@@ -1,0 +1,14 @@
+# Compiled binaries & build artifacts
+AUTO_ZIP.exe
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.nativecodeanalysis.xml
+
+# Local secrets, password history, logs & staging dirs
+passwords.txt
+passwords.txt.*.tmp
+logs/
+_boot.log
+.auto_zip_stage_*/
