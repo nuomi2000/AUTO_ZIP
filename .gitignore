@@ -12,3 +12,7 @@ passwords.txt.*.tmp
 logs/
 _boot.log
 .auto_zip_stage_*/
+
+# Fetched upstream libraries & static build cache (auto-fetched by src/fetch_deps.ps1)
+third_party/
+
