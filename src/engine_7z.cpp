@@ -573,6 +573,48 @@ std::vector<std::wstring> resolve_7z_paths(const NativeRequest& req) {
     return {req.primary_path};
 }
 
+bool is_7z_stream_truncated_volume(IInStream* st, uint64_t total_virt_size) {
+    if (!st || total_virt_size < 32ULL) return false;
+    UInt64 new_pos = 0;
+    if (st->Seek(0, STREAM_SEEK_SET, &new_pos) != S_OK) return false;
+    uint8_t hdr[32]{};
+    size_t total_got = 0;
+    while (total_got < 32) {
+        UInt32 got = 0;
+        if (st->Read(hdr + total_got, static_cast<UInt32>(32 - total_got), &got) != S_OK || got == 0) break;
+        total_got += got;
+    }
+    if (total_got != 32) return false;
+    static constexpr uint8_t sig[6] = {0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C};
+    if (std::memcmp(hdr, sig, 6) != 0) return false;
+
+    auto r32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    auto r64 = [&](const uint8_t* p) -> uint64_t {
+        return static_cast<uint64_t>(r32(p)) | (static_cast<uint64_t>(r32(p + 4)) << 32);
+    };
+
+    uint32_t stored_crc = r32(hdr + 8);
+    uint32_t c = 0xFFFFFFFFU;
+    for (size_t i = 12; i < 32; ++i) {
+        c ^= hdr[i];
+        for (int b = 0; b < 8; ++b) c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+    }
+    if ((c ^ 0xFFFFFFFFU) != stored_crc) return false;
+
+    uint64_t next_off = r64(hdr + 12);
+    uint64_t next_sz = r64(hdr + 20);
+    if (next_sz == 0) return false;
+    uint64_t nh_abs = 0;
+    uint64_t nh_end = 0;
+    if (!checked_add_u64(32ULL, next_off, nh_abs) || !checked_add_u64(nh_abs, next_sz, nh_end)) {
+        return false;
+    }
+    return nh_end > total_virt_size;
+}
+
 bool load_small_7z_into_ram(const NativeRequest& req, std::vector<uint8_t>& out_buf) {
     auto paths = resolve_7z_paths(req);
     uint64_t total = 0;
@@ -626,6 +668,7 @@ NativeStatus sevenz_verify_password(
                 return password.empty() ? NativeStatus::NeedPassword : NativeStatus::WrongPassword;
             }
             if (is_7z_unsupported_archive(arc)) return NativeStatus::UnsupportedMethod;
+            if (is_7z_stream_truncated_volume(in_st, raw_st->total_size())) return NativeStatus::MissingVolume;
             return NativeStatus::ArchiveError;
         }
 
@@ -710,7 +753,15 @@ std::wstring sevenz_find_password_parallel(
                 header_encrypted = raw_open->password_requested();
                 if (!header_encrypted) {
                     if (out_status) {
-                        *out_status = is_7z_unsupported_archive(arc) ? NativeStatus::UnsupportedMethod : NativeStatus::ArchiveError;
+                        uint64_t st_sz = use_ram ? static_cast<uint64_t>(ram_buf.size())
+                                                 : (mv_probe ? mv_probe->total_size() : 0ULL);
+                        if (is_7z_unsupported_archive(arc)) {
+                            *out_status = NativeStatus::UnsupportedMethod;
+                        } else if (is_7z_stream_truncated_volume(probe_st, st_sz)) {
+                            *out_status = NativeStatus::MissingVolume;
+                        } else {
+                            *out_status = NativeStatus::ArchiveError;
+                        }
                     }
                     return {};
                 }
@@ -873,6 +924,10 @@ NativeExtractResult sevenz_extract(
             } else if (is_7z_unsupported_archive(arc)) {
                 res.status = NativeStatus::UnsupportedMethod;
                 res.error_msg = L"Unsupported 7z archive feature or codec";
+            } else if (is_7z_stream_truncated_volume(in_st, raw_st->total_size())) {
+                res.status = NativeStatus::MissingVolume;
+                res.missing_split_volume = true;
+                res.error_msg = L"Incomplete/split 7z archive (missing continuation volume(s))";
             } else {
                 res.status = NativeStatus::ArchiveError;
                 res.error_msg = L"Cannot open 7z archive";
