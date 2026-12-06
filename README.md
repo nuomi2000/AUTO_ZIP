@@ -1,4 +1,4 @@
-# AUTO_ZIP (v4.0)
+# AUTO_ZIP (v4.1)
 
 **完全獨立、免安裝任何外部軟體**的 Windows x64 原生 C++20 遞迴與偽裝壓縮檔自動解壓工具。  
 自 **`v4.0`** 起內建靜態連結的原生解壓引擎（**`libdeflate`** + **`7-Zip`** + **`RARLAB UnRAR`**），不再依賴 Bandizip 即可直接高速解壓 **ZIP / ZIP64、7z、RAR4 / RAR5、TAR、GZIP、BZIP2、XZ、ZSTD**，並保留可選的 Bandizip (`bz.exe`) 備援以相容罕見封存格式（ALZ / EGG / CAB / ISO / WIM / DMG / VHD / ACE / LZH 等）。
@@ -6,9 +6,10 @@
 ## 主要特色
 
 - **真正的零外部相依單一執行檔**：
-  - 採用 MSVC `/MT` 全靜態編譯連結（約 **1.16 MB**），僅相依 Windows 內建系統 DLL（`KERNEL32.dll`、`USER32.dll`、`ADVAPI32.dll`、`ole32.dll`、`OLEAUT32.dll`），無 VC++ Runtime、無第三方 DLL、**無需安裝 Bandizip 或任何套件**，直接複製到其他 Windows 10/11 電腦即可使用。
+  - 採用 MSVC `/MT` 全靜態編譯連結（約 **1.19 MB**），僅相依 Windows 內建系統 DLL（`KERNEL32.dll`、`USER32.dll`、`ADVAPI32.dll`、`ole32.dll`、`OLEAUT32.dll`），無 VC++ Runtime、無第三方 DLL、**無需安裝 Bandizip 或任何套件**，直接複製到其他 Windows 10/11 電腦即可使用。
 - **內建高效能原生解壓引擎（同行程、零子行程開銷）**：
   - **ZIP / ZIP64 (`src/engine_zip.cpp`)**：整合 `libdeflate v1.27`（AVX2/SSE2/PCLMULQDQ）多執行緒並發解壓、串流 Deflate（>64 MB）、BZip2 (Method 12)、LZMA (Method 14)、ZSTD (Method 93)、傳統 ZipCrypto 與 **WinZip AES-128/192/256 (AE-1/AE-2)**（硬體 SHA-NI PBKDF2-HMAC-SHA1 + AES-NI/VAES-256 CTR + Encrypt-then-MAC 記憶體並行破解）。
+    - **`v4.1` 三段式容錯 MP4／容器夾帶 ZIP 解析器**：原生支援尾端反審查雜訊與後置 `moov`（16 MiB 滑動視窗掃描 + >16 MiB LFH 鏈步進定位完整 CD）、半調整／縮短封面有號位移（`int64_t base_shift`）自動校準、非標準單碟 `eocd_disk` 與 `PK\x05\x05` 數位簽章容錯、**ZIP 偽加密自動偵測與免密碼解鎖**（單旗標與雙旗標皆支援），以及針對非標準結構的直開 Bandizip 無縫備援。
   - **7z (`src/engine_7z.cpp`)**：靜態連結 `7-Zip 26.06` 核心（LZMA / LZMA2 / PPMd / BZip2 / Deflate / BCJ2 / 7zAES），搭配自訂虛擬多卷位移串流（`MultiVolumeOffsetInStream`）與純記憶體並行密碼驗證（`SharedMemoryInStream`）。
   - **RAR4 / RAR5 (`src/engine_rar.cpp`)**：靜態連結 `RARLAB UnRAR 7.2.1` 完整支援 RAR4/RAR5 與多卷解壓，並內建無鎖 8 核硬體 SHA-NI **RAR5 PBKDF2-HMAC-SHA256 `PswCheck`** 並行密碼掃描器。
   - **串流壓縮格式 (`src/engine_stream.cpp`)**：原生零複製位移串流支援 **TAR**（POSIX / GNU / PAX / legacy v7）、**GZIP**（`libdeflate` 快速路徑 + 多成員串流）、**BZIP2**、**XZ** 與 **ZSTD**。
@@ -18,7 +19,7 @@
   - 偽裝或異常編號分卷（如 `.7z.000/.001`、`.7z.001.jpg + .7z.002.png`、`.z01.jpg + .zip.mp4`）透過虛擬串流直接在記憶體對接多卷，無需建立硬連結或重新命名原始檔案。
 - **多層壓縮與偽裝檔偵測架構**：
   - **Layer 1**：直接檔頭／檔尾魔數檢查（含 7z CRC32、RAR4 CRC16、RAR5 CRC32 精確校驗），最低可辨識至 32 bytes 的微小單檔。
-  - **Layer 2**：結構化媒體容器結尾跳躍（MP4/MOV、PNG `IEND`、RIFF/OpenDML `AVIX`、BMP、JPEG `FF D9`、GIF、PDF `%%EOF`、MKV/WebM EBML、FLV），零誤判放行正常媒體檔，並精準攔截尾端夾帶壓縮檔。
+  - **Layer 2**：結構化媒體容器結尾跳躍（MP4/MOV 含 `free`/`skip`/`uuid`/`mdat` Box 內嵌與擴容 `mdat` 偵測、PNG `IEND`、RIFF/OpenDML `AVIX`、BMP、JPEG `FF D9`、GIF、PDF `%%EOF`、MKV/WebM EBML、FLV），零誤判放行正常媒體檔，並精準攔截夾帶壓縮檔。
   - **Layer 3**：32 MB 記憶體映射 + SSE2 SIMD 嵌入式特徵掃描（7z / RAR4 / RAR5）與尾段 ZIP EOCD 定位（含 `.exe` 防誤切守衛，並原生支援 ZIP 自解壓檔）。
   - **Layer 4（可選）**：若系統有安裝 Bandizip（且未加 `--no-bz`），對罕見格式自動啟用 `bz.exe` 備援。
 - **智慧密碼提示與防誤判過濾**：
@@ -40,7 +41,7 @@ AUTO_ZIP.exe [-v|--version] [--scan-only DIR] [--pwd-file PATH] [--log-dir DIR] 
 
 | 參數 / 環境變數 | 說明 | 預設值 |
 | :--- | :--- | :--- |
-| `-v` / `--version` | 顯示版本資訊 (`AUTO_ZIP v4.0`) | — |
+| `-v` / `--version` | 顯示版本資訊 (`AUTO_ZIP v4.1`) | — |
 | `-h` / `--help` | 顯示使用說明 | — |
 | `--scan-only DIR` | 僅掃描指定目錄並輸出偵測結果，不執行解壓 | — |
 | `--no-bz` | 停用 Bandizip 備援，強制 100% 純內建原生引擎運作 | 關閉（自動偵測選用備援） |
@@ -67,18 +68,18 @@ src\build.bat
 
 第三方開源授權聲明詳見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-## 品質與效能實測 (`v4.0`)
+## 品質與效能實測 (`v4.1`)
 
-- **編譯與靜態分析**：MSVC `/W4` **0 警告 0 錯誤**；MSVC `/analyze` 針對全部 5 個專案原始檔（`auto_zip.cpp`、`engine_zip.cpp`、`engine_stream.cpp`、`engine_7z.cpp`、`engine_rar.cpp`）**0 警告**；歷經三輪獨立深度代碼與資安審查簽核通過。
-- **自動化測試**：**82 項**自動化測試全數通過（65 項全功能與壓測套件 + 17 項審查回歸測試，另額外驗證 `.zst` 與 ZIP Method 93 原生解壓），涵蓋純 `--no-bz` 獨立模式、WinZip AES-256 (Deflate/BZip2)、RAR5、Multi-Stream BZip2、XZ/ZSTD/ZIP-LZMA、虛擬多卷（含 `.zip.001/.tar.001`）、Zero-Copy 位移串流、Zip-Slip / Symlink / NTFS 保留名 / OOM 炸彈防護與 20 種畸形壞檔模糊測試（0 崩潰）。
-- **同機實測效能對比（`AUTO_ZIP v4.0 --no-bz` vs 傳統呼叫外部 `bz.exe`）**：
+- **編譯與靜態分析**：MSVC `/W4` **0 警告 0 錯誤**；MSVC `/analyze` 針對全部 5 個專案原始檔（`auto_zip.cpp`、`engine_zip.cpp`、`engine_stream.cpp`、`engine_7z.cpp`、`engine_rar.cpp`）**0 警告**；`v4.0` 與 `v4.1` 歷經多輪獨立深度代碼與資安審查簽核 `RELEASE READY`。
+- **自動化測試**：**94 項**自動化測試全數通過（65 項全功能與壓測套件 + 29 項資安與 MP4/容器夾帶 ZIP 審查回歸測試），涵蓋純 `--no-bz` 獨立模式、MP4 夾帶 ZIP 全變體（反審查尾端雜訊、100 KB / 18 MB 後置 `moov`、`free`/擴容 `mdat` 內嵌、半調整與負位移、偽加密自動解鎖、多檔 `PK\x05\x05` 數位簽章、截斷檔與內嵌 `.docx`/`.iso` 防劫持）、WinZip AES-256 (Deflate/BZip2)、RAR5、Multi-Stream BZip2、XZ/ZSTD/ZIP-LZMA、虛擬多卷（含 `.zip.001/.tar.001`）、Zero-Copy 位移串流、Zip-Slip / Symlink / NTFS 保留名 / OOM 炸彈防護與 20 種畸形壞檔模糊測試（0 崩潰）。
+- **同機實測效能對比（`AUTO_ZIP v4.1 --no-bz` vs 傳統呼叫外部 `bz.exe`）**：
 
-| 測試項目 | 呼叫外部 `bz.exe` | `AUTO_ZIP v4.0` 原生引擎 (`--no-bz`) | 加速倍率 |
+| 測試項目 | 呼叫外部 `bz.exe` | `AUTO_ZIP v4.1` 原生引擎 (`--no-bz`) | 加速倍率 |
 | :--- | ---: | ---: | ---: |
-| 100 候選密碼加密 ZIP 並行破解（第 85 組命中，8 執行緒） | `249.1 ms` | **`16.9–19.9 ms`** | **12.5x–14.7x** |
-| 40 個小壓縮檔批次解壓（20 ZIP + 20 7z） | `626.2 ms` | **`123.4–125.9 ms`** | **5.0x–5.1x** |
-| 33 候選密碼加密 7z 並行破解（第 28 組命中，8 執行緒） | `285.1 ms` (`v3.6`: `303.1 ms`) | **`115.9 ms`** | **2.46x–2.62x** |
-| 120 檔 ZIP 解壓（8 執行緒 `libdeflate`） | `73.4 ms` | **`66.2–67.5 ms`** | **1.09x–1.11x** |
-| WinZip AES-256 (AE-2) 50 密碼並行破解 + 解壓 | — | **`30.1–49.8 ms`** | 原生 SHA-NI / AES-NI |
-| RAR5 20 密碼無鎖 SHA-NI 掃描 + 原生 UnRAR 解壓 | — | **`17.0 ms`** | 原生無鎖 SHA-NI |
-| 250 張純 JPG 相簿快速略過 / 70.0 MB 多格式容器掃描 | — | **`11.7 ms` / `17.7 ms`** | 0 誤判 |
+| 100 候選密碼加密 ZIP 並行破解（第 85 組命中，8 執行緒） | `249.1 ms` | **`21.7 ms`** | **11.5x** |
+| 40 個小壓縮檔批次解壓（20 ZIP + 20 7z） | `626.2 ms` | **`149.7 ms`** | **4.2x** |
+| 33 候選密碼加密 7z 並行破解（第 28 組命中，8 執行緒） | `285.1 ms` (`v3.6`: `303.1 ms`) | **`115.5 ms`** | **2.47x–2.62x** |
+| 120 檔 ZIP 解壓（8 執行緒 `libdeflate`） | `73.4 ms` | **`70.5 ms`** | **1.04x** |
+| WinZip AES-256 (AE-2) 50 密碼並行破解 + 解壓 | — | **`49.3 ms`** | 原生 SHA-NI / AES-NI |
+| RAR5 20 密碼無鎖 SHA-NI 掃描 + 原生 UnRAR 解壓 | — | **`17.9 ms`** | 原生無鎖 SHA-NI |
+| 250 張純 JPG 相簿快速略過 / 70.0 MB 多格式容器掃描 | — | **`12.1 ms` / `17.0 ms`** | 0 誤判 |

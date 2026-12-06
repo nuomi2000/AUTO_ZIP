@@ -25,6 +25,7 @@ enum class NativeStatus {
     NeedPassword,
     WrongPassword,
     UnsupportedMethod,
+    FormatParseError,
     ArchiveError,
     Cancelled,
     IoError

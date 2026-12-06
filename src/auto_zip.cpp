@@ -1,4 +1,4 @@
-// AUTO_ZIP v4.0 - Standalone Native C++20 Win64 Recursive Archive & Disguised Archive Extractor
+// AUTO_ZIP v4.1 - Standalone Native C++20 Win64 Recursive Archive & Disguised Archive Extractor
 // Built-in static engines: ZIP/ZIP64 (libdeflate), 7z (7-Zip SDK), RAR4/RAR5 (UnRAR), TAR/GZ/BZ2/XZ/ZSTD.
 // Zero external runtime or package dependencies (static /MT CRT, pure Win32 APIs; Bandizip bz.exe optional fallback).
 
@@ -1827,14 +1827,32 @@ struct MagicMatch {
 };
 
 bool is_plausible_zip_lfh(const uint8_t* buf, size_t n) {
-    if (n < 4 || std::memcmp(buf, SIG_ZIP_LOCAL, 4) != 0) return false;
-    if (n < 30) return true;
+    if (n < 30 || std::memcmp(buf, SIG_ZIP_LOCAL, 4) != 0) return false;
     uint8_t ver_need = buf[4];
     uint8_t host_os = buf[5];
     uint16_t method = read_le16(buf + 8);
     uint16_t fn_len = read_le16(buf + 26);
     bool valid_method = (method <= 19) || (method >= 93 && method <= 99);
     return ver_need <= 63 && host_os <= 20 && valid_method && fn_len >= 1 && fn_len <= 4096;
+}
+
+bool is_strong_zip_lfh_no_eocd(const uint8_t* buf, size_t n, uint64_t rem_bytes) {
+    size_t off = 0;
+    if (n >= 34 && std::memcmp(buf, "PK00", 4) == 0 && std::memcmp(buf + 4, SIG_ZIP_LOCAL, 4) == 0) {
+        off = 4;
+    }
+    if (n < off + 30 || rem_bytes < off + 30) return false;
+    const uint8_t* p = buf + off;
+    size_t pn = n - off;
+    if (!is_plausible_zip_lfh(p, pn)) return false;
+    uint16_t fn_len = read_le16(p + 26);
+    uint16_t ex_len = read_le16(p + 28);
+    if (static_cast<uint64_t>(off) + 30ULL + fn_len + ex_len > rem_bytes) return false;
+    size_t check_fn = std::min<size_t>(fn_len, pn - 30);
+    for (size_t k = 0; k < check_fn; ++k) {
+        if (p[30 + k] < 0x20) return false;
+    }
+    return true;
 }
 
 bool detect_magic_at(const uint8_t* buf, size_t n, MagicMatch& out, bool strict_embedded = false) {
@@ -2000,7 +2018,7 @@ bool locate_zip_cd(
     out = {};
     if (file_size < 22) return false;
 
-    uint64_t tail_len = std::min<uint64_t>(file_size, 65557ULL);
+    uint64_t tail_len = std::min<uint64_t>(file_size, ZIP_TAIL_SCAN_BYTES);
     uint64_t tail_off = file_size - tail_len;
     const uint8_t* tail_ptr = nullptr;
     std::vector<uint8_t> tail_alloc;
@@ -2014,84 +2032,108 @@ bool locate_zip_cd(
         tail_ptr = tail_alloc.data();
     }
 
-    size_t eocd_pos = std::string::npos;
-    uint16_t comment_len = 0;
+    auto try_eocd_at = [&](size_t eocd_pos) -> bool {
+        uint16_t clen = read_le16(tail_ptr + eocd_pos + 20);
+        uint64_t eocd_abs = tail_off + eocd_pos;
+        uint64_t cd_size = read_le32(tail_ptr + eocd_pos + 12);
+        uint64_t cd_offset = read_le32(tail_ptr + eocd_pos + 16);
+        uint64_t anchor_abs = eocd_abs;
+        bool must_z64 = (cd_offset == 0xFFFFFFFFULL || cd_size == 0xFFFFFFFFULL);
+
+        uint8_t loc_buf[20]{};
+        bool has_loc = false;
+        if (eocd_pos >= 20) {
+            std::memcpy(loc_buf, tail_ptr + eocd_pos - 20, 20);
+            has_loc = (std::memcmp(loc_buf, SIG_ZIP64_LOC, 4) == 0);
+        } else if (eocd_abs >= 20) {
+            DWORD lgot = 0;
+            has_loc = read_at(hFile, eocd_abs - 20ULL, loc_buf, 20, lgot) && lgot == 20 &&
+                      std::memcmp(loc_buf, SIG_ZIP64_LOC, 4) == 0;
+        }
+
+        if (has_loc) {
+            uint64_t z64_off = read_le64(loc_buf + 8);
+            uint64_t z64_actual = 0;
+            uint8_t z64[56]{};
+            DWORD zgot = 0;
+            bool z64_ok = false;
+            uint64_t z64_end = 0;
+            if (native::checked_add_u64(z64_off, 56ULL, z64_end) && z64_end <= eocd_abs - 20ULL &&
+                read_at(hFile, z64_off, z64, 56, zgot) && zgot == 56 &&
+                std::memcmp(z64, "\x50\x4B\x06\x06", 4) == 0) {
+                z64_ok = true;
+                z64_actual = z64_off;
+            } else if (eocd_abs >= 76) {
+                uint64_t shifted_z64 = eocd_abs - 76ULL;
+                if (read_at(hFile, shifted_z64, z64, 56, zgot) && zgot == 56 &&
+                    std::memcmp(z64, "\x50\x4B\x06\x06", 4) == 0) {
+                    z64_ok = true;
+                    z64_actual = shifted_z64;
+                }
+            }
+            if (z64_ok) {
+                uint64_t z_cd_size = read_le64(z64 + 40);
+                uint64_t z_cd_offset = read_le64(z64 + 48);
+                if (z_cd_size == 0 || z_cd_size > z64_actual) return false;
+                cd_size = z_cd_size;
+                cd_offset = z_cd_offset;
+                anchor_abs = z64_actual;
+            } else if (must_z64) {
+                return false;
+            }
+        } else if (must_z64) {
+            return false;
+        }
+
+        if (cd_size == 0 || cd_size > anchor_abs) return false;
+
+        uint8_t sig[4]{};
+        DWORD sgot = 0;
+        uint64_t cd_sig_end = 0;
+        uint64_t found_cd_off = 0;
+        bool cd_ok = false;
+        if (native::checked_add_u64(cd_offset, 4ULL, cd_sig_end) && cd_sig_end <= anchor_abs &&
+            read_at(hFile, cd_offset, sig, 4, sgot) && sgot == 4 &&
+            std::memcmp(sig, SIG_ZIP_CD, 4) == 0) {
+            found_cd_off = cd_offset;
+            cd_ok = true;
+        } else {
+            uint64_t expected_cd_off = anchor_abs - cd_size;
+            if (expected_cd_off + 4 <= anchor_abs && read_at(hFile, expected_cd_off, sig, 4, sgot) && sgot == 4 &&
+                std::memcmp(sig, SIG_ZIP_CD, 4) == 0) {
+                found_cd_off = expected_cd_off;
+                cd_ok = true;
+            }
+        }
+        if (!cd_ok) return false;
+
+        out.cd_offset = found_cd_off;
+        out.cd_size = cd_size;
+        out.declared_cd_offset = cd_offset;
+        if (clen > 0 && eocd_pos + 22 + clen <= got) {
+            out.comment_raw.assign(reinterpret_cast<const char*>(tail_ptr + eocd_pos + 22), clen);
+        } else {
+            out.comment_raw.clear();
+        }
+        return true;
+    };
+
+    // Pass 1: exact-EOF EOCD
     for (size_t i = got - 22; ; --i) {
         if (std::memcmp(tail_ptr + i, SIG_ZIP_EOCD, 4) == 0) {
             uint16_t clen = read_le16(tail_ptr + i + 20);
-            if (i + 22 + clen == got) {
-                eocd_pos = i;
-                comment_len = clen;
-                break;
-            }
+            if (i + 22 + clen == got && try_eocd_at(i)) return true;
         }
         if (i == 0) break;
     }
-    if (eocd_pos == std::string::npos) return false;
-
-    if (comment_len > 0) {
-        out.comment_raw.assign(reinterpret_cast<const char*>(tail_ptr + eocd_pos + 22), comment_len);
-    }
-
-    uint64_t eocd_abs = tail_off + eocd_pos;
-    uint64_t cd_size = read_le32(tail_ptr + eocd_pos + 12);
-    uint64_t cd_offset = read_le32(tail_ptr + eocd_pos + 16);
-    uint64_t anchor_abs = eocd_abs;
-
-    if (cd_offset == 0xFFFFFFFFULL || cd_size == 0xFFFFFFFFULL) {
-        if (eocd_pos < 20 || std::memcmp(tail_ptr + eocd_pos - 20, SIG_ZIP64_LOC, 4) != 0) {
-            return false;
+    // Pass 2: tolerant EOCD with trailing data / MP4 moov / anti-censor bytes after EOCD
+    int tried = 0;
+    for (size_t i = got - 22; ; --i) {
+        if (std::memcmp(tail_ptr + i, SIG_ZIP_EOCD, 4) == 0) {
+            if (try_eocd_at(i)) return true;
+            if (++tried >= 12) break;
         }
-        uint64_t z64_off = read_le64(tail_ptr + eocd_pos - 12);
-        uint64_t z64_actual = 0;
-        uint8_t z64[56]{};
-        DWORD zgot = 0;
-        bool z64_ok = false;
-        uint64_t z64_end = 0;
-        if (native::checked_add_u64(z64_off, 56ULL, z64_end) && z64_end <= eocd_abs &&
-            read_at(hFile, z64_off, z64, 56, zgot) && zgot == 56 &&
-            std::memcmp(z64, "\x50\x4B\x06\x06", 4) == 0) {
-            z64_ok = true;
-            z64_actual = z64_off;
-        } else if (eocd_abs >= 76) {
-            uint64_t shifted_z64 = eocd_abs - 76ULL;
-            if (read_at(hFile, shifted_z64, z64, 56, zgot) && zgot == 56 &&
-                std::memcmp(z64, "\x50\x4B\x06\x06", 4) == 0) {
-                z64_ok = true;
-                z64_actual = shifted_z64;
-            }
-        }
-        if (!z64_ok) return false;
-        uint64_t z_cd_size = read_le64(z64 + 40);
-        uint64_t z_cd_offset = read_le64(z64 + 48);
-        if (z_cd_size == 0 || z_cd_size > z64_actual) return false;
-        cd_size = z_cd_size;
-        cd_offset = z_cd_offset;
-        anchor_abs = z64_actual;
-    }
-
-    if (cd_size == 0 || cd_size > anchor_abs) return false;
-
-    uint8_t sig[4]{};
-    DWORD sgot = 0;
-    uint64_t cd_sig_end = 0;
-    if (native::checked_add_u64(cd_offset, 4ULL, cd_sig_end) && cd_sig_end <= anchor_abs &&
-        read_at(hFile, cd_offset, sig, 4, sgot) && sgot == 4 &&
-        std::memcmp(sig, SIG_ZIP_CD, 4) == 0) {
-        out.cd_offset = cd_offset;
-        out.cd_size = cd_size;
-        out.declared_cd_offset = cd_offset;
-        return true;
-    }
-
-    // Fallback for prepended cover media / SFX offset shifts
-    uint64_t expected_cd_off = anchor_abs - cd_size;
-    if (expected_cd_off + 4 <= anchor_abs && read_at(hFile, expected_cd_off, sig, 4, sgot) && sgot == 4 &&
-        std::memcmp(sig, SIG_ZIP_CD, 4) == 0) {
-        out.cd_offset = expected_cd_off;
-        out.cd_size = cd_size;
-        out.declared_cd_offset = cd_offset;
-        return true;
+        if (i == 0) break;
     }
 
     return false;
@@ -2460,17 +2502,51 @@ ContainerCheckStatus find_container_end_offset(
             }
             if (!printable) break;
 
-            uint64_t box_size = read_be32(hdr);
-            if (box_size == 1) {
+            uint64_t raw_size = read_be32(hdr);
+            uint64_t hdr_len = 8ULL;
+            uint64_t box_size = raw_size;
+            if (raw_size == 1) {
                 if (got < 16) break;
                 box_size = read_be64(hdr + 8);
+                hdr_len = 16ULL;
                 if (box_size < 16) break;
-            } else if (box_size == 0) {
-                return ContainerCheckStatus::NotContainer;
-            } else if (box_size < 8) {
+            } else if (raw_size == 0) {
+                box_size = file_size - pos;
+            } else if (raw_size < 8) {
                 break;
             }
             if (box_size > file_size - pos) break;
+
+            // Detect archives legally wrapped inside MP4 free/skip/uuid/mdat boxes (common cloud-drive disguise)
+            bool is_payload_box = (std::memcmp(hdr + 4, "free", 4) == 0 ||
+                                   std::memcmp(hdr + 4, "skip", 4) == 0 ||
+                                   std::memcmp(hdr + 4, "uuid", 4) == 0 ||
+                                   std::memcmp(hdr + 4, "mdat", 4) == 0);
+            if (is_payload_box) {
+                uint64_t extra_hdr = (std::memcmp(hdr + 4, "uuid", 4) == 0) ? 16ULL : 0ULL;
+                if (box_size >= hdr_len + extra_hdr + 64ULL) {
+                    uint64_t inner_off = pos + hdr_len + extra_hdr;
+                    uint8_t peek[128]{};
+                    size_t pgot = 0;
+                    if (reader.read_some(inner_off, peek, sizeof(peek), pgot) && pgot >= 32) {
+                        MagicMatch inner_mm{};
+                        if (detect_magic_at(peek, pgot, inner_mm, /*strict_embedded=*/true)) {
+                            bool ok_inner = true;
+                            if (std::strcmp(inner_mm.fmt, "zip") == 0) {
+                                ok_inner = is_strong_zip_lfh_no_eocd(peek, pgot, file_size - inner_off);
+                            }
+                            if (ok_inner) {
+                                out_ctype = "mp4_box";
+                                out_offset = inner_off;
+                                return ContainerCheckStatus::HasTrailingPayload;
+                            }
+                        }
+                    }
+                }
+            }
+            if (raw_size == 0) {
+                return ContainerCheckStatus::NotContainer;
+            }
             pos += box_size;
             ++valid_boxes;
         }
@@ -2480,6 +2556,7 @@ ContainerCheckStatus find_container_end_offset(
             return ContainerCheckStatus::HasTrailingPayload;
         }
         if (valid_boxes >= 2 && pos >= 32 && pos <= file_size && (file_size - pos) < 32) {
+            out_ctype = "mp4";
             return ContainerCheckStatus::IntactExactEnd;
         }
         return ContainerCheckStatus::NotContainer;
@@ -3094,6 +3171,32 @@ bool detect_archive(
         uint64_t end_off = 0;
         ContainerCheckStatus cstat = find_container_end_offset(hFile, file_size, head, head_got, ctype, end_off);
         if (cstat == ContainerCheckStatus::IntactExactEnd) {
+            // Even when MP4 boxes reach exact EOF, tools sometimes enlarge mdat/free box_size to
+            // absorb an appended ZIP after real video frames. One 128 KiB tail check catches this
+            // with near-zero cost and strict CD+LFH validation.
+            if (ctype == "mp4" && has_zip_tail_eocd()) {
+                ZipCdInfo zinfo;
+                if (locate_zip_cd(hFile, file_size, zinfo,
+                                  cached_tail_ok ? cached_tail_buf.data() : nullptr,
+                                  cached_tail_ok ? cached_tail_buf.size() : 0) &&
+                    zinfo.cd_offset >= zinfo.declared_cd_offset) {
+                    uint64_t zip_start = zinfo.cd_offset - zinfo.declared_cd_offset;
+                    uint8_t lfh_peek[128]{};
+                    DWORD lgot = 0;
+                    if (zip_start > 0 && zip_start < zinfo.cd_offset &&
+                        read_at(hFile, zip_start, lfh_peek, sizeof(lfh_peek), lgot) &&
+                        is_strong_zip_lfh_no_eocd(lfh_peek, lgot, file_size - zip_start)) {
+                        out_hit = {
+                            path,
+                            L"container_tail:mp4_in_box->zip@" + std::to_wstring(zip_start),
+                            zip_start,
+                            L".zip"
+                        };
+                        CloseHandle(hFile);
+                        return true;
+                    }
+                }
+            }
             CloseHandle(hFile);
             return false;
         }
@@ -3105,7 +3208,11 @@ bool detect_archive(
                 uint64_t rem_bytes = (end_off < file_size) ? (file_size - end_off) : 0;
                 bool strict_hit = is_strong_container_tail_magic(tail_hdr, tail_got, rem_bytes, tail_mm);
                 if (strict_hit && std::strcmp(tail_mm.fmt, "zip") == 0 && !has_zip_tail_eocd()) {
-                    strict_hit = false;
+                    // Allow strong plausible ZIP LFH (including PK00 prefix) at exact container end even if
+                    // trailing MP4 moov or anti-censor bytes push EOCD beyond the 128 KiB tail scan window!
+                    if (!is_strong_zip_lfh_no_eocd(tail_hdr, tail_got, rem_bytes)) {
+                        strict_hit = false;
+                    }
                 }
                 if (strict_hit) {
                     bool is_native_tail = (std::strcmp(tail_mm.fmt, "zip") == 0 ||
@@ -4860,6 +4967,19 @@ native::NativeRequest build_native_request(
     }
 
     req.original_stem = v_info.canonical_name;
+    // Never hijack explicitly detected non-native archive formats (e.g. .iso/.vhd/.dmg/.wim/.cab)
+    // that happen to contain an uncompressed .docx/.zip near their tail!
+    if (!payload_ext.empty()) {
+        static const std::unordered_set<std::wstring> non_native_exts = {
+            L".iso", L".dmg", L".vhd", L".vhdx", L".cab", L".wim", L".lz4",
+            L".xar", L".alz", L".egg", L".ace", L".lzh", L".deb", L".rpm",
+            L".cpio", L".arj", L".udf", L".chm", L".msi", L".squashfs"
+        };
+        if (non_native_exts.contains(to_lower_win32(payload_ext))) {
+            req.format = native::NativeFormat::Unknown;
+            return req;
+        }
+    }
     auto siblings = get_sibling_volumes(archive_path);
 
     bool is_concat_part = (v_info.kind == VolumeKind::DotNumExt || v_info.kind == VolumeKind::GenericNum) ||
@@ -4974,7 +5094,11 @@ NativeDispatchOutcome unlock_and_extract_native(
             logger.log(L"  [OK] extracted natively (" + std::wstring(fmt_name) + L").");
             return NativeDispatchOutcome::Extracted;
         }
-        if (res.status == native::NativeStatus::UnsupportedMethod) {
+        if (res.status == native::NativeStatus::UnsupportedMethod ||
+            res.status == native::NativeStatus::FormatParseError) {
+            if (res.status == native::NativeStatus::FormatParseError && !res.error_msg.empty()) {
+                logger.log(L"  [INFO] Native parser note (" + std::wstring(fmt_name) + L"): " + res.error_msg);
+            }
             return NativeDispatchOutcome::FallbackToBz;
         }
         logger.log(L"  [FAIL] Native archive error (" + std::wstring(fmt_name) + L"): " + res.error_msg);
@@ -4988,6 +5112,41 @@ NativeDispatchOutcome unlock_and_extract_native(
     NativeEncInfo native_enc = inspect_native_encryption(enc_probe_path, req.payload_offset);
 
     if (native_enc.known_encrypted) {
+        if (req.format == native::NativeFormat::Zip) {
+            // Fast pre-flight: catches non-standard ZIP structure (immediate Bandizip fallback without
+            // prompting for password twice) AND transparently unlocks pseudo-encrypted ZIPs!
+            auto pre_st = native::verify_password_native(req, L"", g_cancel_requested);
+            if (g_cancel_requested.load(std::memory_order_relaxed) || pre_st == native::NativeStatus::Cancelled) {
+                return NativeDispatchOutcome::Failed;
+            }
+            if (pre_st == native::NativeStatus::FormatParseError ||
+                pre_st == native::NativeStatus::UnsupportedMethod) {
+                logger.log(L"  [INFO] Native parser note (ZIP): pre-flight structure/method fallback -> trying Bandizip");
+                return NativeDispatchOutcome::FallbackToBz;
+            }
+            if (pre_st == native::NativeStatus::Ok) {
+                logger.log(L"  [1] pseudo-encrypted ZIP detected natively; extracting without password...");
+                auto res = run_native_extract(L"");
+                if (g_cancel_requested.load(std::memory_order_relaxed) || res.status == native::NativeStatus::Cancelled) {
+                    return NativeDispatchOutcome::Failed;
+                }
+                if (res.status == native::NativeStatus::Ok) {
+                    logger.log(L"  [OK] extracted pseudo-encrypted archive (native ZIP).");
+                    return NativeDispatchOutcome::Extracted;
+                }
+                if (res.status == native::NativeStatus::UnsupportedMethod ||
+                    res.status == native::NativeStatus::FormatParseError) {
+                    if (!res.error_msg.empty()) {
+                        logger.log(L"  [INFO] Native parser note (ZIP): " + res.error_msg);
+                    }
+                    return NativeDispatchOutcome::FallbackToBz;
+                }
+                if (res.status != native::NativeStatus::NeedPassword && res.status != native::NativeStatus::WrongPassword) {
+                    logger.log(L"  [FAIL] Archive error (native ZIP): " + res.error_msg);
+                    return NativeDispatchOutcome::Failed;
+                }
+            }
+        }
         logger.log(L"  [1] encrypted archive detected natively; skipping unencrypted attempt.");
     } else {
         logger.log(L"  [1] trying without password...");
@@ -4999,7 +5158,11 @@ NativeDispatchOutcome unlock_and_extract_native(
             logger.log(L"  [OK] not encrypted (native " + std::wstring(fmt_name) + L").");
             return NativeDispatchOutcome::Extracted;
         }
-        if (res.status == native::NativeStatus::UnsupportedMethod) {
+        if (res.status == native::NativeStatus::UnsupportedMethod ||
+            res.status == native::NativeStatus::FormatParseError) {
+            if (res.status == native::NativeStatus::FormatParseError && !res.error_msg.empty()) {
+                logger.log(L"  [INFO] Native parser note (" + std::wstring(fmt_name) + L"): " + res.error_msg);
+            }
             return NativeDispatchOutcome::FallbackToBz;
         }
         if (res.status != native::NativeStatus::NeedPassword && res.status != native::NativeStatus::WrongPassword) {
@@ -5019,7 +5182,11 @@ NativeDispatchOutcome unlock_and_extract_native(
         if (g_cancel_requested.load(std::memory_order_relaxed) || vst == native::NativeStatus::Cancelled) {
             return {PwdAttemptStatus::FatalError, L"Interrupted by user"};
         }
-        if (vst == native::NativeStatus::UnsupportedMethod) {
+        if (vst == native::NativeStatus::UnsupportedMethod ||
+            vst == native::NativeStatus::FormatParseError) {
+            if (vst == native::NativeStatus::FormatParseError) {
+                logger.log(L"  [INFO] Native parser note (" + std::wstring(fmt_name) + L"): structure fallback -> trying Bandizip");
+            }
             return {PwdAttemptStatus::FallbackToBz, L""};
         }
         if (vst == native::NativeStatus::IoError) {
@@ -5113,7 +5280,11 @@ NativeDispatchOutcome unlock_and_extract_native(
                     if (g_cancel_requested.load(std::memory_order_relaxed) || scan_st == native::NativeStatus::Cancelled) {
                         return NativeDispatchOutcome::Failed;
                     }
-                    if (scan_st == native::NativeStatus::UnsupportedMethod) {
+                    if (scan_st == native::NativeStatus::UnsupportedMethod ||
+                        scan_st == native::NativeStatus::FormatParseError) {
+                        if (scan_st == native::NativeStatus::FormatParseError) {
+                            logger.log(L"  [INFO] Native parser note (" + std::wstring(fmt_name) + L"): structure fallback -> trying Bandizip");
+                        }
                         return NativeDispatchOutcome::FallbackToBz;
                     }
                     if (scan_st == native::NativeStatus::IoError) {
@@ -5205,7 +5376,14 @@ NativeDispatchOutcome unlock_and_extract_native(
     return NativeDispatchOutcome::Failed;
 }
 
-bool unlock_and_extract_bz(
+enum class BzExtractOutcome {
+    Extracted,
+    OpenFailed,
+    PasswordFailed,
+    Cancelled
+};
+
+BzExtractOutcome unlock_and_extract_bz(
     const std::wstring& bz_path,
     const std::wstring& eff_path,
     const std::wstring& original_path,
@@ -5230,10 +5408,10 @@ bool unlock_and_extract_bz(
     } else {
         logger.log(L"  [1] trying without password...");
         BzResult res = extract_attempt(bz_path, eff_path, out_dir, L"");
-        if (g_cancel_requested.load(std::memory_order_relaxed) || res.exit_code == -3) return false;
+        if (g_cancel_requested.load(std::memory_order_relaxed) || res.exit_code == -3) return BzExtractOutcome::Cancelled;
         if (res.success()) {
             logger.log(L"  [OK] not encrypted.");
-            return true;
+            return BzExtractOutcome::Extracted;
         }
         if (!res.needs_pwd()) {
             std::wstring err_line = L"Unknown error";
@@ -5250,7 +5428,7 @@ bool unlock_and_extract_bz(
                 pos = nl + 1;
             }
             logger.log(L"  [FAIL] Archive error (exit code " + std::to_wstring(res.exit_code) + L"): " + err_line);
-            return false;
+            return BzExtractOutcome::OpenFailed;
         }
 
         if (res.is_header_encrypted()) {
@@ -5288,9 +5466,9 @@ bool unlock_and_extract_bz(
             extract_attempt(bz_path, eff_path, out_dir, last_pwd).success()) {
             logger.log(L"  [OK] session password worked.");
             pwd_store.remember(last_pwd);
-            return true;
+            return BzExtractOutcome::Extracted;
         }
-        if (g_cancel_requested.load(std::memory_order_relaxed)) return false;
+        if (g_cancel_requested.load(std::memory_order_relaxed)) return BzExtractOutcome::Cancelled;
     }
 
     // [1.5] Try password hints from filename, folder name, archive comment & sidecar .txt/.nfo
@@ -5307,12 +5485,12 @@ bool unlock_and_extract_bz(
             logger.log(L"  [1.5] trying filename/folder/comment/txt password hint(s)...");
             bool allow_list_for_hints = (eff_size >= PROBE_ENTRY_MAX_BYTES || filtered_hints.size() >= 2);
             for (const auto& hint : filtered_hints) {
-                if (g_cancel_requested.load(std::memory_order_relaxed)) return false;
+                if (g_cancel_requested.load(std::memory_order_relaxed)) return BzExtractOutcome::Cancelled;
                 if (!verify_candidate_pwd(hint, allow_list_for_hints)) continue;
                 if (extract_attempt(bz_path, eff_path, out_dir, hint).success()) {
                     last_pwd = hint;
                     logger.log(L"  [OK] filename hint matched: " + hint);
-                    return true;
+                    return BzExtractOutcome::Extracted;
                 }
             }
         }
@@ -5332,31 +5510,31 @@ bool unlock_and_extract_bz(
             if (cands.size() >= 3 && parallel_workers >= 2) {
                 std::wstring probe_entry;
                 if (!is_header_enc) probe_entry = ensure_probe_entry(true);
-                if (g_cancel_requested.load(std::memory_order_relaxed)) return false;
+                if (g_cancel_requested.load(std::memory_order_relaxed)) return BzExtractOutcome::Cancelled;
                 if (is_header_enc || !probe_entry.empty()) {
                     used_parallel = true;
                     std::wstring matched = find_password_parallel(
                         bz_path, eff_path, cands, is_header_enc, probe_entry, parallel_workers
                     );
-                    if (g_cancel_requested.load(std::memory_order_relaxed)) return false;
+                    if (g_cancel_requested.load(std::memory_order_relaxed)) return BzExtractOutcome::Cancelled;
                     if (!matched.empty() && extract_attempt(bz_path, eff_path, out_dir, matched).success()) {
                         last_pwd = matched;
                         logger.log(L"  [OK] matched (parallel): " + matched);
                         pwd_store.remember(matched);
-                        return true;
+                        return BzExtractOutcome::Extracted;
                     }
                 }
             }
             if (!used_parallel) {
                 bool allow_list_for_cands = (eff_size >= PROBE_ENTRY_MAX_BYTES || cands.size() >= 2);
                 for (const auto& cand : cands) {
-                    if (g_cancel_requested.load(std::memory_order_relaxed)) return false;
+                    if (g_cancel_requested.load(std::memory_order_relaxed)) return BzExtractOutcome::Cancelled;
                     if (!verify_candidate_pwd(cand, allow_list_for_cands)) continue;
                     if (extract_attempt(bz_path, eff_path, out_dir, cand).success()) {
                         last_pwd = cand;
                         logger.log(L"  [OK] matched: " + cand);
                         pwd_store.remember(cand);
-                        return true;
+                        return BzExtractOutcome::Extracted;
                     }
                 }
             }
@@ -5369,7 +5547,7 @@ bool unlock_and_extract_bz(
         logger.log(L"  [2] no password list at " + pwd_store.path());
     }
 
-    if (g_cancel_requested.load(std::memory_order_relaxed)) return false;
+    if (g_cancel_requested.load(std::memory_order_relaxed)) return BzExtractOutcome::Cancelled;
 
     // [3] Manual password prompt (up to 5 tries)
     logger.log(L"  [3] manual password (blank = skip, max 5 tries):");
@@ -5387,7 +5565,7 @@ bool unlock_and_extract_bz(
         std::wstring manual_pw;
         if (!read_line_utf16(manual_pw) || manual_pw.empty()) break;
         if (!verify_candidate_pwd(manual_pw, eff_size >= PROBE_ENTRY_MAX_BYTES)) {
-            if (g_cancel_requested.load(std::memory_order_relaxed)) return false;
+            if (g_cancel_requested.load(std::memory_order_relaxed)) return BzExtractOutcome::Cancelled;
             logger.log(L"  [FAIL] wrong password.");
             continue;
         }
@@ -5395,12 +5573,12 @@ bool unlock_and_extract_bz(
             last_pwd = manual_pw;
             logger.log(L"  [OK] manual password worked.");
             pwd_store.remember(manual_pw);
-            return true;
+            return BzExtractOutcome::Extracted;
         }
         logger.log(L"  [FAIL] wrong password.");
     }
 
-    return false;
+    return g_cancel_requested.load(std::memory_order_relaxed) ? BzExtractOutcome::Cancelled : BzExtractOutcome::PasswordFailed;
 }
 
 bool run_batch(
@@ -5539,26 +5717,44 @@ bool run_batch(
                 extracted_ok = true;
             } else if (outcome == NativeDispatchOutcome::FallbackToBz) {
                 if (!bz_path.empty()) {
-                    if (!shared_staged) {
-                        shared_staged = std::make_unique<StagedArchiveContext>(current, q_item.payload_offset, q_item.payload_ext);
-                        if (shared_staged->ok()) {
-                            const std::wstring& eff_path = shared_staged->effective_path();
-                            if (eff_path != current) {
-                                if (q_item.payload_offset > 0) {
-                                    logger.log(L"  [INFO] Sliced embedded payload @ offset " + std::to_wstring(q_item.payload_offset) + L" bytes");
-                                } else {
-                                    logger.log(L"  [INFO] Staged split volume -> " + path_filename(eff_path));
+                    bool tried_direct_zip = false;
+                    bool should_try_staged = true;
+                    if (nreq.format == native::NativeFormat::Zip && q_item.payload_offset > 0 &&
+                        !probe_with_bandizip(bz_path, current).empty()) {
+                        // Bandizip recognized the polyglot MP4+ZIP directly without slicing (preserving
+                        // absolute offsets when CD offsets include cover media size). Only slice if bz
+                        // hits an OpenFailed error — never slice/re-prompt on wrong/skipped password!
+                        logger.log(L"  [INFO] Trying Bandizip fallback directly on container-embedded ZIP...");
+                        tried_direct_zip = true;
+                        BzExtractOutcome direct_out = unlock_and_extract_bz(
+                            bz_path, current, current, out_dir, pwd_store, parallel_workers, logger, last_pwd
+                        );
+                        extracted_ok = (direct_out == BzExtractOutcome::Extracted);
+                        should_try_staged = (direct_out == BzExtractOutcome::OpenFailed);
+                    }
+                    if (!extracted_ok && should_try_staged && !g_cancel_requested.load(std::memory_order_relaxed)) {
+                        if (!shared_staged) {
+                            shared_staged = std::make_unique<StagedArchiveContext>(current, q_item.payload_offset, q_item.payload_ext);
+                            if (shared_staged->ok()) {
+                                const std::wstring& eff_path = shared_staged->effective_path();
+                                if (eff_path != current) {
+                                    if (q_item.payload_offset > 0) {
+                                        logger.log(L"  [INFO] Sliced embedded payload @ offset " + std::to_wstring(q_item.payload_offset) + L" bytes");
+                                    } else {
+                                        logger.log(L"  [INFO] Staged split volume -> " + path_filename(eff_path));
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (!shared_staged->ok()) {
-                        logger.log(L"  [FAIL] Failed to stage archive for Bandizip fallback.");
-                        extracted_ok = false;
-                    } else {
-                        extracted_ok = unlock_and_extract_bz(
-                            bz_path, shared_staged->effective_path(), current, out_dir, pwd_store, parallel_workers, logger, last_pwd
-                        );
+                        if (!shared_staged->ok()) {
+                            logger.log(L"  [FAIL] Failed to stage archive for Bandizip fallback.");
+                            extracted_ok = false;
+                        } else if (!tried_direct_zip || shared_staged->effective_path() != current) {
+                            BzExtractOutcome staged_out = unlock_and_extract_bz(
+                                bz_path, shared_staged->effective_path(), current, out_dir, pwd_store, parallel_workers, logger, last_pwd
+                            );
+                            extracted_ok = (staged_out == BzExtractOutcome::Extracted);
+                        }
                     }
                 } else {
                     logger.log(L"  [FAIL] Format requires external Bandizip (bz.exe) fallback, which is unavailable.");
@@ -5720,7 +5916,7 @@ int wmain(int argc, wchar_t* argv[]) {
 
     enable_windows_ansi();
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-    SetConsoleTitleW(L"AUTO_ZIP v4.0 (Native In-Process C++20 Engine)");
+    SetConsoleTitleW(L"AUTO_ZIP v4.1 (Native In-Process C++20 Engine)");
     native::init_native_engines();
 
     CliOptions opts = parse_cli(argc, argv);
@@ -5729,13 +5925,13 @@ int wmain(int argc, wchar_t* argv[]) {
         return 1;
     }
     if (opts.show_help) {
-        write_stdout_line(L"AUTO_ZIP v4.0 - Standalone Native Win64 Recursive & Disguised Archive Extractor", nullptr);
+        write_stdout_line(L"AUTO_ZIP v4.1 - Standalone Native Win64 Recursive & Disguised Archive Extractor", nullptr);
         write_stdout_line(L"Built-in engines: ZIP/ZIP64 (libdeflate), 7z (7-Zip), RAR4/RAR5 (UnRAR), TAR/GZ/BZ2/XZ/ZSTD", nullptr);
         write_stdout_line(L"Usage: AUTO_ZIP.exe [-v|--version] [--no-bz] [--scan-only DIR] [--pwd-file PATH] [--log-dir DIR] [--bz PATH] [--max-files N] [--min-mb N] [--max-depth N] [--workers N] [targets...]", nullptr);
         return 0;
     }
     if (opts.show_version) {
-        write_stdout_line(L"AUTO_ZIP v4.0", nullptr);
+        write_stdout_line(L"AUTO_ZIP v4.1", nullptr);
         return 0;
     }
 
@@ -5799,7 +5995,7 @@ int wmain(int argc, wchar_t* argv[]) {
 
     Logger logger(log_dir, script_dir);
     PasswordStore pwd_store(pwd_file);
-    logger.log(L"==== Session started (AUTO_ZIP v4.0 Standalone Native Engine) ====");
+    logger.log(L"==== Session started (AUTO_ZIP v4.1 Standalone Native Engine) ====");
     logger.log(L"Script dir : " + script_dir);
     logger.log(L"Engine     : Native In-Process (ZIP/7z/RAR/TAR/GZ/BZ2/XZ/ZSTD)");
     logger.log(L"Fallback   : " + (bz_path.empty() ? std::wstring(L"none (standalone mode)") : bz_path));

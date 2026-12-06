@@ -155,18 +155,96 @@ bool is_valid_tar_hdr_512(const uint8_t* buf, size_t n) {
 }
 
 bool has_zip_eocd_tail(HANDLE h, uint64_t fsize, uint64_t base_off) {
-    if (fsize < base_off + 22ULL) return false;
+    if (base_off > fsize || fsize - base_off < 22ULL) return false;
     uint64_t avail = fsize - base_off;
-    uint64_t tlen = std::min<uint64_t>(avail, 65557ULL);
+    uint64_t tlen = std::min<uint64_t>(avail, 262144ULL);
+    uint64_t toff = fsize - tlen;
     std::vector<uint8_t> buf(static_cast<size_t>(tlen));
     DWORD got = 0;
-    if (!read_handle_at(h, fsize - tlen, buf.data(), static_cast<DWORD>(tlen), got) || got < 22) return false;
+    if (!read_handle_at(h, toff, buf.data(), static_cast<DWORD>(tlen), got) || got < 22) return false;
+
+    // Pass 1: exact-EOF EOCD (fast path for standard ZIP/SFX, including empty ZIPs)
     for (size_t i = got - 22; ; --i) {
         if (buf[i] == 0x50 && buf[i + 1] == 0x4B && buf[i + 2] == 0x05 && buf[i + 3] == 0x06) {
             uint16_t clen = rd16(buf.data() + i + 20);
             if (i + 22 + clen == got) return true;
         }
         if (i == 0) break;
+    }
+
+    // Pass 2: trailing bytes after EOCD -> require corroborating PK\x01\x02 CD or PK\x06\x07 ZIP64 Locator
+    // so non-ZIP archives containing uncompressed inner ZIP/DOCX files are never misclassified.
+    int checked = 0;
+    for (size_t i = got - 22; ; --i) {
+        if (buf[i] == 0x50 && buf[i + 1] == 0x4B && buf[i + 2] == 0x05 && buf[i + 3] == 0x06) {
+            uint64_t eocd_abs = toff + static_cast<uint64_t>(i);
+            uint64_t cd_size = rd32(buf.data() + i + 12);
+            uint64_t cd_off = rd32(buf.data() + i + 16);
+            uint8_t sig[4]{};
+            DWORD sgot = 0;
+            if (eocd_abs >= 20ULL && read_handle_at(h, eocd_abs - 20ULL, sig, 4, sgot) &&
+                sgot == 4 && std::memcmp(sig, "\x50\x4B\x06\x07", 4) == 0) {
+                return true;
+            }
+            if (cd_size > 0 && cd_size <= eocd_abs) {
+                uint64_t cands[3]{};
+                size_t nc = 0;
+                uint64_t shifted = 0;
+                if (base_off > 0 && checked_add_u64(base_off, cd_off, shifted) && shifted + 4ULL <= eocd_abs) {
+                    cands[nc++] = shifted;
+                }
+                if (cd_off + 4ULL <= eocd_abs) cands[nc++] = cd_off;
+                if (eocd_abs - cd_size + 4ULL <= eocd_abs) cands[nc++] = eocd_abs - cd_size;
+                for (size_t k = 0; k < nc; ++k) {
+                    if (read_handle_at(h, cands[k], sig, 4, sgot) && sgot == 4 &&
+                        std::memcmp(sig, "\x50\x4B\x01\x02", 4) == 0) {
+                        return true;
+                    }
+                }
+            }
+            if (++checked >= 8) break;
+        }
+        if (i == 0) break;
+    }
+    return false;
+}
+
+bool is_known_non_zip_archive(HANDLE h, uint64_t file_size, uint64_t base_off, const uint8_t* head, DWORD got) {
+    if (got >= 4) {
+        if (std::memcmp(head, "MSCF", 4) == 0 || std::memcmp(head, "xar!", 4) == 0 ||
+            std::memcmp(head, "ALZ\x01", 4) == 0 || std::memcmp(head, "EGGA", 4) == 0 ||
+            std::memcmp(head, "\xED\xAB\xEE\xDB", 4) == 0 ||
+            std::memcmp(head, "\x04\x22\x4D\x18", 4) == 0) {
+            return true;
+        }
+    }
+    if (got >= 6 && (std::memcmp(head, "070701", 6) == 0 || std::memcmp(head, "070702", 6) == 0)) return true;
+    if (got >= 8 && (std::memcmp(head, "MSWIM\x00\x00\x00", 8) == 0 ||
+                     std::memcmp(head, "vhdxfile", 8) == 0 ||
+                     std::memcmp(head, "!<arch>\n", 8) == 0)) {
+        return true;
+    }
+    if (got >= 14 && std::memcmp(head + 7, "**ACE**", 7) == 0) return true;
+    if (base_off == 0) {
+        static constexpr uint64_t ISO_OFFS[3] = {32769ULL, 34817ULL, 36865ULL};
+        uint8_t iso_sig[5]{};
+        DWORD igot = 0;
+        for (uint64_t ioff : ISO_OFFS) {
+            if (file_size >= ioff + 5ULL && read_handle_at(h, ioff, iso_sig, 5, igot) &&
+                igot == 5 && std::memcmp(iso_sig, "CD001", 5) == 0) {
+                return true;
+            }
+        }
+        if (file_size >= 512ULL) {
+            uint8_t ftr[12]{};
+            DWORD fgot = 0;
+            if (read_handle_at(h, file_size - 512ULL, ftr, sizeof(ftr), fgot) && fgot == sizeof(ftr)) {
+                if ((std::memcmp(ftr, "koly", 4) == 0 && ftr[4] == 0 && ftr[5] == 0 && ftr[6] == 0 && ftr[7] == 4) ||
+                    std::memcmp(ftr, "conectix", 8) == 0) {
+                    return true;
+                }
+            }
+        }
     }
     return false;
 }
@@ -435,6 +513,11 @@ NativeFormat detect_native_format(const std::wstring& path, uint64_t payload_off
         }
     }
 
+    if (is_known_non_zip_archive(h, file_size, payload_offset, head, got)) {
+        CloseHandle(h);
+        return NativeFormat::Unknown;
+    }
+
     if (has_zip_eocd_tail(h, file_size, payload_offset)) {
         CloseHandle(h);
         return NativeFormat::Zip;
@@ -526,218 +609,113 @@ struct ZipVolumeHandles {
 struct ParsedZip {
     std::vector<ZipDisk> disks;
     uint64_t total_virtual_size = 0;
-    uint64_t base_shift = 0;  // For single-file ZIP appended to cover media
+    int64_t base_shift = 0;  // Signed shift for single-file ZIP appended to / shifted inside cover media
     std::vector<ZipEntry> entries;
     bool has_encrypted = false;
 };
 
-bool parse_zip_archive(const NativeRequest& req, ParsedZip& out) {
-    out = {};
-    std::vector<std::wstring> paths;
-    if (!req.volume_paths.empty()) {
-        paths = req.volume_paths;
+bool apply_shift_u64(uint64_t off, int64_t shift, uint64_t& out) {
+    if (shift >= 0) {
+        return checked_add_u64(off, static_cast<uint64_t>(shift), out);
+    }
+    uint64_t mag = static_cast<uint64_t>(-(shift + 1)) + 1ULL;
+    if (off < mag) return false;
+    out = off - mag;
+    return true;
+}
+
+bool diff_u64_to_i64(uint64_t a, uint64_t b, int64_t& out) {
+    if (a >= b) {
+        uint64_t d = a - b;
+        if (d > static_cast<uint64_t>(INT64_MAX)) return false;
+        out = static_cast<int64_t>(d);
     } else {
-        paths.push_back(req.primary_path);
+        uint64_t d = b - a;
+        if (d > static_cast<uint64_t>(INT64_MAX)) return false;
+        out = -static_cast<int64_t>(d);
     }
+    return true;
+}
 
-    uint64_t running_base = 0;
-    for (const auto& p : paths) {
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (!GetFileAttributesExW(to_long_path(p).c_str(), GetFileExInfoStandard, &fad) ||
-            (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            return false;
-        }
-        uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-        uint64_t next_base = 0;
-        if (!checked_add_u64(running_base, sz, next_base)) return false;
-        out.disks.push_back({p, sz, running_base});
-        running_base = next_base;
-    }
-    out.total_virtual_size = running_base;
-    if (out.disks.empty() || out.disks.back().size < 22) return false;
-
-    ZipVolumeHandles vh;
-    if (!vh.open_all(out.disks)) return false;
-
-    // Locate EOCD on the last disk
-    const ZipDisk& last_disk = out.disks.back();
-    uint64_t tlen = std::min<uint64_t>(last_disk.size, 65557ULL);
-    uint64_t toff = last_disk.size - tlen;
-    std::vector<uint8_t> tail(static_cast<size_t>(tlen));
-    DWORD tgot = 0;
-    if (!read_handle_at(vh.handles.back(), toff, tail.data(), static_cast<DWORD>(tlen), tgot) || tgot < 22) {
+bool locate_entry_data_voff(
+    const ParsedZip& z, const ZipVolumeHandles& vh, const ZipEntry& e, uint64_t& out_data_voff
+) {
+    if (e.disk_start >= z.disks.size()) return false;
+    uint64_t lfh_voff = 0;
+    if (!checked_add_u64(z.disks[e.disk_start].base_virtual, e.lfh_offset, lfh_voff)) return false;
+    if (z.disks.size() == 1 && !apply_shift_u64(lfh_voff, z.base_shift, lfh_voff)) return false;
+    uint64_t lfh_end = 0;
+    if (!checked_add_u64(lfh_voff, 30ULL, lfh_end) || lfh_end > z.total_virtual_size) return false;
+    uint8_t lfh[30]{};
+    if (!vh.read_virtual(z.disks, lfh_voff, lfh, 30)) return false;
+    if (std::memcmp(lfh, "\x50\x4B\x03\x04", 4) != 0) return false;
+    uint16_t fn_len = rd16(lfh + 26);
+    uint16_t ex_len = rd16(lfh + 28);
+    if (!checked_add_u64(lfh_end, static_cast<uint64_t>(fn_len) + static_cast<uint64_t>(ex_len), out_data_voff)) {
         return false;
     }
+    uint64_t data_end = 0;
+    return checked_add_u64(out_data_voff, e.comp_size, data_end) && data_end <= z.total_virtual_size;
+}
 
-    size_t eocd_pos = std::string::npos;
-    for (size_t i = tgot - 22; ; --i) {
-        if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
-            uint16_t clen = rd16(tail.data() + i + 20);
-            if (i + 22 + clen == tgot) {
-                eocd_pos = i;
-                break;
-            }
-        }
-        if (i == 0) break;
-    }
-    if (eocd_pos == std::string::npos) return false;
-
-    uint32_t eocd_disk = rd16(tail.data() + eocd_pos + 4);
-    uint32_t cd_disk = rd16(tail.data() + eocd_pos + 6);
-    uint64_t cd_entries = rd16(tail.data() + eocd_pos + 10);
-    uint64_t cd_size = rd32(tail.data() + eocd_pos + 12);
-    uint64_t cd_offset = rd32(tail.data() + eocd_pos + 16);
-    uint64_t eocd_abs = last_disk.base_virtual + toff + static_cast<uint64_t>(eocd_pos);
-    uint64_t anchor_abs = eocd_abs;
-    uint32_t z64_total_disks = 0;
-
-    bool need_z64 = (eocd_disk == 0xFFFFU || cd_disk == 0xFFFFU || cd_entries == 0xFFFFU ||
-                     cd_size == 0xFFFFFFFFULL || cd_offset == 0xFFFFFFFFULL);
-    bool must_have_z64 = (eocd_disk == 0xFFFFU || cd_disk == 0xFFFFU ||
-                          cd_size == 0xFFFFFFFFULL || cd_offset == 0xFFFFFFFFULL);
-    if (need_z64) {
-        bool z64_found = false;
-        if (eocd_abs >= 20ULL) {
-            uint8_t loc[20]{};
-            if (vh.read_virtual(out.disks, eocd_abs - 20ULL, loc, 20) &&
-                std::memcmp(loc, "\x50\x4B\x06\x07", 4) == 0) {
-                uint32_t z64_disk = rd32(loc + 4);
-                uint64_t z64_rel = rd64(loc + 8);
-                z64_total_disks = rd32(loc + 16);
-                uint8_t z64[56]{};
-                bool z64_ok = false;
-                uint64_t z64_voff = 0;
-
-                auto try_z64_at = [&](uint64_t cand) -> bool {
-                    uint64_t zend = 0;
-                    if (!checked_add_u64(cand, 56ULL, zend) || zend > eocd_abs - 20ULL) return false;
-                    if (vh.read_virtual(out.disks, cand, z64, 56) && std::memcmp(z64, "\x50\x4B\x06\x06", 4) == 0) {
-                        z64_voff = cand;
-                        return true;
-                    }
-                    return false;
-                };
-
-                if (out.disks.size() == 1 && req.payload_offset > 0) {
-                    uint64_t shifted = 0;
-                    if (checked_add_u64(req.payload_offset, z64_rel, shifted)) {
-                        z64_ok = try_z64_at(shifted);
-                    }
-                }
-                if (!z64_ok && z64_disk < out.disks.size()) {
-                    // For raw byte-split ZIP64 (.zip.001/.zip.002), z64_disk==0 and z64_rel is an archive-wide virtual offset
-                    uint64_t max_lim = (z64_disk == 0 && z64_total_disks <= 1 && out.disks.size() > 1)
-                        ? out.total_virtual_size
-                        : out.disks[z64_disk].size;
-                    uint64_t d_end = 0;
-                    if (checked_add_u64(z64_rel, 56ULL, d_end) && d_end <= max_lim) {
-                        z64_ok = try_z64_at(out.disks[z64_disk].base_virtual + z64_rel);
-                    }
-                }
-                if (!z64_ok && eocd_abs >= 76ULL) {
-                    z64_ok = try_z64_at(eocd_abs - 76ULL);
-                }
-                if (!z64_ok) return false;
-
-                eocd_disk = rd32(z64 + 16);
-                cd_disk = rd32(z64 + 20);
-                cd_entries = rd64(z64 + 32);
-                cd_size = rd64(z64 + 40);
-                cd_offset = rd64(z64 + 48);
-                anchor_abs = z64_voff;
-                z64_found = true;
-            }
-        }
-        if (!z64_found && must_have_z64) return false;
-    }
-
-    // Distinguish true PKWARE split ZIP (.z01/.zip: eocd_disk > 0) from raw byte-split ZIP (.zip.001/.zip.002: eocd_disk == 0)
-    if (eocd_disk > 0) {
-        if (eocd_disk + 1ULL != out.disks.size()) return false;
-        if (z64_total_disks != 0 && z64_total_disks != out.disks.size()) return false;
-    } else if (z64_total_disks > 1 && z64_total_disks != out.disks.size()) {
-        return false;
-    }
-
-    if (cd_size == 0) {
-        return cd_entries == 0;  // Valid empty ZIP
-    }
-    constexpr uint64_t MAX_CD_BYTES = 256ULL * 1024 * 1024;
+bool parse_cd_entries_buffer(
+    const uint8_t* cd_data, size_t cd_len, uint64_t expected_entries,
+    size_t disk_count, std::vector<ZipEntry>& out_entries, bool& out_has_encrypted
+) {
     constexpr uint64_t MAX_ZIP_ENTRIES = 2000000ULL;
-    if (cd_size > MAX_CD_BYTES || cd_entries > MAX_ZIP_ENTRIES) return false;
+    out_entries.clear();
+    out_has_encrypted = false;
 
-    uint64_t cd_voff = 0;
-    if (out.disks.size() == 1) {
-        uint8_t sig[4]{};
-        uint64_t shifted_cd = 0;
-        uint64_t end_check = 0;
-        if (req.payload_offset > 0 &&
-            checked_add_u64(req.payload_offset, cd_offset, shifted_cd) &&
-            checked_add_u64(shifted_cd, cd_size, end_check) &&
-            end_check <= anchor_abs &&
-            vh.read_virtual(out.disks, shifted_cd, sig, 4) &&
-            std::memcmp(sig, "\x50\x4B\x01\x02", 4) == 0) {
-            cd_voff = shifted_cd;
-            out.base_shift = req.payload_offset;
-        } else if (checked_add_u64(cd_offset, cd_size, end_check) &&
-                   end_check <= anchor_abs &&
-                   vh.read_virtual(out.disks, cd_offset, sig, 4) &&
-                   std::memcmp(sig, "\x50\x4B\x01\x02", 4) == 0) {
-            cd_voff = cd_offset;
-            out.base_shift = 0;
-        } else if (cd_size <= anchor_abs &&
-                   vh.read_virtual(out.disks, anchor_abs - cd_size, sig, 4) &&
-                   std::memcmp(sig, "\x50\x4B\x01\x02", 4) == 0) {
-            cd_voff = anchor_abs - cd_size;
-            out.base_shift = (cd_voff >= cd_offset) ? (cd_voff - cd_offset) : 0;
-        } else {
-            return false;
+    auto rest_all_zero = [&](size_t from) -> bool {
+        for (size_t k = from; k < cd_len; ++k) {
+            if (cd_data[k] != 0) return false;
         }
-    } else {
-        if (cd_disk >= out.disks.size()) return false;
-        uint64_t cd_end = 0;
-        if (!checked_add_u64(out.disks[cd_disk].base_virtual, cd_offset, cd_voff) ||
-            !checked_add_u64(cd_voff, cd_size, cd_end) ||
-            cd_end > out.total_virtual_size) {
-            return false;
-        }
-        uint8_t sig[4]{};
-        if (!vh.read_virtual(out.disks, cd_voff, sig, 4) ||
-            std::memcmp(sig, "\x50\x4B\x01\x02", 4) != 0) {
-            return false;
-        }
-    }
-
-    std::vector<uint8_t> cd(static_cast<size_t>(cd_size));
-    if (!vh.read_virtual(out.disks, cd_voff, cd.data(), cd.size())) return false;
+        return true;
+    };
 
     size_t pos = 0;
-    while (pos < cd.size()) {
-        if (cd.size() - pos < 46) return false;
-        if (std::memcmp(cd.data() + pos, "\x50\x4B\x01\x02", 4) != 0) return false;
-        if (out.entries.size() >= MAX_ZIP_ENTRIES) return false;
+    while (pos < cd_len) {
+        bool count_satisfied = (expected_entries == 0 || out_entries.size() >= expected_entries);
+        if (cd_len - pos < 46) {
+            if (!out_entries.empty() &&
+                ((count_satisfied && rest_all_zero(pos)) ||
+                 (expected_entries > 0 && out_entries.size() >= expected_entries))) {
+                break;
+            }
+            return false;
+        }
+        if (std::memcmp(cd_data + pos, "\x50\x4B\x01\x02", 4) != 0) {
+            if (!out_entries.empty()) {
+                if (expected_entries > 0 && out_entries.size() >= expected_entries) break;
+                if (count_satisfied && (std::memcmp(cd_data + pos, "\x50\x4B\x05\x05", 4) == 0 || rest_all_zero(pos))) {
+                    break;
+                }
+            }
+            return false;
+        }
+        if (out_entries.size() >= MAX_ZIP_ENTRIES) return false;
 
         ZipEntry e;
-        uint16_t ver_made = rd16(cd.data() + pos + 4);
+        uint16_t ver_made = rd16(cd_data + pos + 4);
         uint8_t host_os = static_cast<uint8_t>(ver_made >> 8);
-        e.flags = rd16(cd.data() + pos + 8);
-        e.method = rd16(cd.data() + pos + 10);
-        e.dos_time = rd16(cd.data() + pos + 12);
-        e.dos_date = rd16(cd.data() + pos + 14);
-        e.crc32 = rd32(cd.data() + pos + 16);
-        e.comp_size = rd32(cd.data() + pos + 20);
-        e.uncomp_size = rd32(cd.data() + pos + 24);
-        uint16_t fn_len = rd16(cd.data() + pos + 28);
-        uint16_t ex_len = rd16(cd.data() + pos + 30);
-        uint16_t cm_len = rd16(cd.data() + pos + 32);
-        e.disk_start = rd16(cd.data() + pos + 34);
-        uint32_t ext_attr = rd32(cd.data() + pos + 38);
-        e.lfh_offset = rd32(cd.data() + pos + 42);
+        e.flags = rd16(cd_data + pos + 8);
+        e.method = rd16(cd_data + pos + 10);
+        e.dos_time = rd16(cd_data + pos + 12);
+        e.dos_date = rd16(cd_data + pos + 14);
+        e.crc32 = rd32(cd_data + pos + 16);
+        e.comp_size = rd32(cd_data + pos + 20);
+        e.uncomp_size = rd32(cd_data + pos + 24);
+        uint16_t fn_len = rd16(cd_data + pos + 28);
+        uint16_t ex_len = rd16(cd_data + pos + 30);
+        uint16_t cm_len = rd16(cd_data + pos + 32);
+        e.disk_start = rd16(cd_data + pos + 34);
+        uint32_t ext_attr = rd32(cd_data + pos + 38);
+        e.lfh_offset = rd32(cd_data + pos + 42);
 
         size_t entry_total = 46ULL + fn_len + ex_len + cm_len;
-        if (entry_total > cd.size() - pos) return false;
+        if (entry_total > cd_len - pos) return false;
 
-        std::string_view raw_name(reinterpret_cast<const char*>(cd.data() + pos + 46), fn_len);
+        std::string_view raw_name(reinterpret_cast<const char*>(cd_data + pos + 46), fn_len);
         std::wstring utf8_override;
 
         bool need_z64_uncomp = (e.uncomp_size == 0xFFFFFFFFULL);
@@ -749,7 +727,7 @@ bool parse_zip_archive(const NativeRequest& req, ParsedZip& out) {
         bool got_z64_lfh = !need_z64_lfh;
         bool got_z64_disk = !need_z64_disk;
 
-        const uint8_t* ex = cd.data() + pos + 46 + fn_len;
+        const uint8_t* ex = cd_data + pos + 46 + fn_len;
         size_t ep = 0;
         while (ep + 4 <= ex_len) {
             uint16_t eid = rd16(ex + ep);
@@ -793,6 +771,11 @@ bool parse_zip_archive(const NativeRequest& req, ParsedZip& out) {
             ep += 4 + esz;
         }
 
+        // Single-disk archives (or obfuscated/merged single files) should not fail solely on disk_start=0xFFFF
+        if (disk_count == 1) {
+            e.disk_start = 0;
+            got_z64_disk = true;
+        }
         if (!got_z64_uncomp || !got_z64_comp || !got_z64_lfh || !got_z64_disk) return false;
 
         e.name = !utf8_override.empty() ? std::move(utf8_override)
@@ -811,34 +794,780 @@ bool parse_zip_archive(const NativeRequest& req, ParsedZip& out) {
                    unix_dir || ((ext_attr & 0x10U) != 0 && e.uncomp_size == 0);
         e.is_encrypted = ((e.flags & 0x0001U) != 0) && !e.is_dir && !e.is_special;
         e.is_strong_enc = ((e.flags & (0x0040U | 0x2000U)) != 0) && !e.is_dir;
-        if (e.is_encrypted) out.has_encrypted = true;
+        if (e.is_encrypted) out_has_encrypted = true;
 
-        out.entries.push_back(std::move(e));
+        out_entries.push_back(std::move(e));
         pos += entry_total;
     }
 
     return true;
 }
 
-bool locate_entry_data_voff(
-    const ParsedZip& z, const ZipVolumeHandles& vh, const ZipEntry& e, uint64_t& out_data_voff
+// Verify & calibrate signed base_shift on single-disk archives (handles half-adjusted offsets,
+// replaced/shortened cover media, and prevents Pass 2 hijacking by embedded STORE .docx/.zip!)
+bool calibrate_single_disk_shift(
+    ParsedZip& z, const ZipVolumeHandles& vh, uint64_t payload_offset, bool strict_anchor_guard
 ) {
-    if (e.disk_start >= z.disks.size()) return false;
-    uint64_t lfh_voff = 0;
-    if (!checked_add_u64(z.disks[e.disk_start].base_virtual, e.lfh_offset, lfh_voff)) return false;
-    if (z.disks.size() == 1 && !checked_add_u64(lfh_voff, z.base_shift, lfh_voff)) return false;
-    uint64_t lfh_end = 0;
-    if (!checked_add_u64(lfh_voff, 30ULL, lfh_end) || lfh_end > z.total_virtual_size) return false;
-    uint8_t lfh[30]{};
-    if (!vh.read_virtual(z.disks, lfh_voff, lfh, 30)) return false;
-    if (std::memcmp(lfh, "\x50\x4B\x03\x04", 4) != 0) return false;
-    uint16_t fn_len = rd16(lfh + 26);
-    uint16_t ex_len = rd16(lfh + 28);
-    if (!checked_add_u64(lfh_end, static_cast<uint64_t>(fn_len) + static_cast<uint64_t>(ex_len), out_data_voff)) {
+    if (z.disks.size() != 1 || z.entries.empty()) return true;
+
+    // Pick first & last regular file entries (falling back to entries[0] if archive only has dirs)
+    size_t first_idx = std::string::npos;
+    size_t last_idx = std::string::npos;
+    uint64_t min_lfh_off = UINT64_MAX;
+    for (size_t i = 0; i < z.entries.size(); ++i) {
+        const auto& e = z.entries[i];
+        if (e.lfh_offset < min_lfh_off) min_lfh_off = e.lfh_offset;
+        if (!e.is_dir && !e.is_special) {
+            if (first_idx == std::string::npos) first_idx = i;
+            last_idx = i;
+        }
+    }
+    if (first_idx == std::string::npos) {
+        first_idx = 0;
+        last_idx = 0;
+    }
+
+    // Check if payload_offset itself already begins with a real ZIP LFH (PK\x03\x04 or PK00PK\x03\x04)
+    bool anchor_has_lfh = false;
+    bool anchor_has_pk00 = false;
+    if (strict_anchor_guard && payload_offset + 8ULL <= z.total_virtual_size) {
+        uint8_t ahdr[8]{};
+        if (vh.read_virtual(z.disks, payload_offset, ahdr, 8)) {
+            if (std::memcmp(ahdr, "\x50\x4B\x03\x04", 4) == 0) {
+                anchor_has_lfh = true;
+            } else if (std::memcmp(ahdr, "PK00\x50\x4B\x03\x04", 8) == 0) {
+                anchor_has_lfh = true;
+                anchor_has_pk00 = true;
+            }
+        }
+    }
+
+    int64_t orig_shift = z.base_shift;
+    auto verify_shift = [&](int64_t cand_shift) -> bool {
+        if (anchor_has_lfh) {
+            uint64_t phys_min = 0;
+            if (!apply_shift_u64(min_lfh_off, cand_shift, phys_min)) return false;
+            bool matches_anchor = (phys_min == payload_offset) ||
+                                  (anchor_has_pk00 && phys_min == payload_offset + 4ULL);
+            if (!matches_anchor) return false;
+        }
+        z.base_shift = cand_shift;
+        uint64_t dv = 0;
+        if (!locate_entry_data_voff(z, vh, z.entries[first_idx], dv)) return false;
+        if (last_idx != first_idx && !locate_entry_data_voff(z, vh, z.entries[last_idx], dv)) return false;
+        return true;
+    };
+
+    int64_t cands[6]{};
+    size_t nc = 0;
+    auto push_cand = [&](int64_t s) {
+        for (size_t k = 0; k < nc; ++k) {
+            if (cands[k] == s) return;
+        }
+        if (nc < 6) cands[nc++] = s;
+    };
+    push_cand(orig_shift);
+    if (payload_offset <= static_cast<uint64_t>(INT64_MAX)) {
+        push_cand(static_cast<int64_t>(payload_offset));
+    }
+    push_cand(0);
+    int64_t anchor_delta = 0;
+    if (diff_u64_to_i64(payload_offset, min_lfh_off, anchor_delta)) {
+        push_cand(anchor_delta);
+    }
+    if (anchor_has_pk00 && diff_u64_to_i64(payload_offset + 4ULL, min_lfh_off, anchor_delta)) {
+        push_cand(anchor_delta);
+    }
+
+    for (size_t k = 0; k < nc; ++k) {
+        if (verify_shift(cands[k])) return true;
+    }
+
+    z.base_shift = orig_shift;
+    return false;
+}
+
+bool try_parse_from_eocd(
+    const NativeRequest& req, const ZipVolumeHandles& vh, ParsedZip& out,
+    uint64_t eocd_abs, const uint8_t eocd[22], bool strict_lfh_verify, std::wstring& diag
+) {
+    uint32_t eocd_disk = rd16(eocd + 4);
+    uint32_t cd_disk = rd16(eocd + 6);
+    uint64_t cd_entries = rd16(eocd + 10);
+    uint64_t cd_size = rd32(eocd + 12);
+    uint64_t cd_offset = rd32(eocd + 16);
+    uint64_t anchor_abs = eocd_abs;
+    uint32_t z64_total_disks = 0;
+
+    bool must_have_z64 = (cd_size == 0xFFFFFFFFULL || cd_offset == 0xFFFFFFFFULL ||
+                          (out.disks.size() > 1 && (eocd_disk == 0xFFFFU || cd_disk == 0xFFFFU)));
+
+    // Always inspect ZIP64 EOCD Locator if present immediately before EOCD (even when 32-bit fields didn't saturate!)
+    bool z64_found = false;
+    if (eocd_abs >= 20ULL) {
+        uint8_t loc[20]{};
+        if (vh.read_virtual(out.disks, eocd_abs - 20ULL, loc, 20) &&
+            std::memcmp(loc, "\x50\x4B\x06\x07", 4) == 0) {
+            uint32_t z64_disk = rd32(loc + 4);
+            uint64_t z64_rel = rd64(loc + 8);
+            z64_total_disks = rd32(loc + 16);
+            uint8_t z64[56]{};
+            bool z64_ok = false;
+            uint64_t z64_voff = 0;
+            uint64_t loc_abs = eocd_abs - 20ULL;
+
+            auto try_z64_at = [&](uint64_t cand) -> bool {
+                uint64_t zend = 0;
+                if (!checked_add_u64(cand, 56ULL, zend) || zend > loc_abs) return false;
+                if (vh.read_virtual(out.disks, cand, z64, 56) &&
+                    std::memcmp(z64, "\x50\x4B\x06\x06", 4) == 0 &&
+                    rd64(z64 + 4) >= 44ULL) {
+                    z64_voff = cand;
+                    return true;
+                }
+                return false;
+            };
+
+            if (out.disks.size() == 1 && req.payload_offset > 0) {
+                uint64_t shifted = 0;
+                if (checked_add_u64(req.payload_offset, z64_rel, shifted)) {
+                    z64_ok = try_z64_at(shifted);
+                }
+            }
+            if (!z64_ok && z64_disk < out.disks.size()) {
+                uint64_t max_lim = (z64_disk == 0 && z64_total_disks <= 1 && out.disks.size() > 1)
+                    ? out.total_virtual_size
+                    : out.disks[z64_disk].size;
+                uint64_t d_end = 0;
+                if (checked_add_u64(z64_rel, 56ULL, d_end) && d_end <= max_lim) {
+                    z64_ok = try_z64_at(out.disks[z64_disk].base_virtual + z64_rel);
+                }
+            }
+            if (!z64_ok && loc_abs >= 56ULL) {
+                z64_ok = try_z64_at(loc_abs - 56ULL);
+            }
+            // Fallback: scan up to 4 KiB backwards before Locator for variable-length ZIP64 EOCD (extensible data sector)
+            if (!z64_ok && loc_abs >= 56ULL) {
+                uint64_t scan_len = std::min<uint64_t>(loc_abs, 4096ULL);
+                uint64_t scan_start = loc_abs - scan_len;
+                std::vector<uint8_t> zbuf(static_cast<size_t>(scan_len));
+                if (vh.read_virtual(out.disks, scan_start, zbuf.data(), zbuf.size())) {
+                    for (size_t i = zbuf.size() - 56; ; --i) {
+                        if (zbuf[i] == 0x50 && zbuf[i + 1] == 0x4B && zbuf[i + 2] == 0x06 && zbuf[i + 3] == 0x06) {
+                            uint64_t rec_sz = rd64(zbuf.data() + i + 4);
+                            uint64_t expected_end = 0;
+                            if (rec_sz >= 44ULL && checked_add_u64(scan_start + i + 12ULL, rec_sz, expected_end) &&
+                                expected_end == loc_abs) {
+                                std::memcpy(z64, zbuf.data() + i, 56);
+                                z64_voff = scan_start + i;
+                                z64_ok = true;
+                                break;
+                            }
+                        }
+                        if (i == 0) break;
+                    }
+                }
+            }
+
+            if (z64_ok) {
+                eocd_disk = rd32(z64 + 16);
+                cd_disk = rd32(z64 + 20);
+                cd_entries = rd64(z64 + 32);
+                cd_size = rd64(z64 + 40);
+                cd_offset = rd64(z64 + 48);
+                anchor_abs = z64_voff;
+                z64_found = true;
+            } else if (must_have_z64) {
+                diag = L"ZIP64 EOCD record not found";
+                return false;
+            }
+        }
+    }
+    if (!z64_found && must_have_z64) {
+        diag = L"Missing required ZIP64 EOCD Locator";
         return false;
     }
-    uint64_t data_end = 0;
-    return checked_add_u64(out_data_voff, e.comp_size, data_end) && data_end <= z.total_virtual_size;
+
+    // For multi-volume archives, verify PKWARE split count vs raw byte-split; for single-file archives,
+    // allow obfuscated/merged non-zero eocd_disk as long as CD & LFH resolve inside the file.
+    if (out.disks.size() > 1) {
+        if (eocd_disk > 0) {
+            if (eocd_disk + 1ULL != out.disks.size()) {
+                diag = L"Split ZIP disk count mismatch";
+                return false;
+            }
+            if (z64_total_disks != 0 && z64_total_disks != out.disks.size()) {
+                diag = L"Split ZIP64 disk count mismatch";
+                return false;
+            }
+        } else if (z64_total_disks > 1 && z64_total_disks != out.disks.size()) {
+            diag = L"ZIP64 total disk mismatch";
+            return false;
+        }
+    }
+
+    if (cd_size == 0) {
+        if (strict_lfh_verify) return false;
+        if (cd_entries == 0) {
+            out.entries.clear();
+            out.has_encrypted = false;
+            return true;
+        }
+        diag = L"Zero-size ZIP central directory with non-zero entries";
+        return false;
+    }
+
+    constexpr uint64_t MAX_CD_BYTES = 256ULL * 1024 * 1024;
+    constexpr uint64_t MAX_ZIP_ENTRIES = 2000000ULL;
+    if (cd_size > MAX_CD_BYTES || cd_entries > MAX_ZIP_ENTRIES) {
+        diag = L"ZIP central directory size or entry count exceeds safety limit";
+        return false;
+    }
+
+    bool exact_count_known = (cd_entries > 0 && (cd_entries < 65535ULL || z64_found));
+
+    if (out.disks.size() == 1) {
+        if (cd_size > anchor_abs) {
+            diag = L"ZIP central directory size exceeds bytes before EOCD";
+            return false;
+        }
+        struct CdCand {
+            uint64_t voff = 0;
+            uint64_t len = 0;
+            int64_t shift = 0;
+            bool exact_len = true;
+        };
+        std::vector<CdCand> cands;
+        auto push_cd = [&](uint64_t voff, uint64_t len, int64_t shift, bool exact_len) {
+            if (len == 0 || len > MAX_CD_BYTES) return;
+            uint64_t endp = 0;
+            if (!checked_add_u64(voff, len, endp) || endp > anchor_abs) return;
+            for (const auto& c : cands) {
+                if (c.voff == voff && c.len == len) return;
+            }
+            uint8_t sig[4]{};
+            if (vh.read_virtual(out.disks, voff, sig, 4) && std::memcmp(sig, "\x50\x4B\x01\x02", 4) == 0) {
+                cands.push_back({voff, len, shift, exact_len});
+            }
+        };
+
+        auto shift_for = [&](uint64_t voff) -> int64_t {
+            int64_t d = 0;
+            if (diff_u64_to_i64(voff, cd_offset, d)) return d;
+            return (req.payload_offset <= static_cast<uint64_t>(INT64_MAX)) ? static_cast<int64_t>(req.payload_offset) : 0;
+        };
+
+        // 1. Exact Archive Digital Signature (PK\x05\x05 + 2B len + data) immediately before anchor_abs
+        if (anchor_abs >= 6ULL) {
+            uint64_t sig_win = std::min<uint64_t>(anchor_abs, 4096ULL);
+            uint64_t sig_start = anchor_abs - sig_win;
+            std::vector<uint8_t> sbuf(static_cast<size_t>(sig_win));
+            if (vh.read_virtual(out.disks, sig_start, sbuf.data(), sbuf.size())) {
+                for (size_t i = sbuf.size() - 6; ; --i) {
+                    if (sbuf[i] == 0x50 && sbuf[i + 1] == 0x4B && sbuf[i + 2] == 0x05 && sbuf[i + 3] == 0x05) {
+                        uint16_t dsig_len = rd16(sbuf.data() + i + 4);
+                        if (sig_start + i + 6ULL + dsig_len == anchor_abs) {
+                            uint64_t cd_end = sig_start + i;
+                            if (cd_size <= cd_end) {
+                                uint64_t cv = cd_end - cd_size;
+                                push_cd(cv, cd_size, shift_for(cv), true);
+                            }
+                            break;
+                        }
+                    }
+                    if (i == 0) break;
+                }
+            }
+        }
+
+        // 2. Standard shifted_cd (payload_offset + cd_offset), allowing small <=4 KiB cd_size overshoot
+        if (req.payload_offset > 0) {
+            uint64_t shifted_cd = 0;
+            if (checked_add_u64(req.payload_offset, cd_offset, shifted_cd) && shifted_cd < anchor_abs) {
+                uint64_t avail = anchor_abs - shifted_cd;
+                int64_t pshift = (req.payload_offset <= static_cast<uint64_t>(INT64_MAX))
+                    ? static_cast<int64_t>(req.payload_offset) : 0;
+                if (cd_size <= avail) {
+                    push_cd(shifted_cd, cd_size, pshift, true);
+                } else if (cd_size - avail <= 4096ULL) {
+                    push_cd(shifted_cd, avail, pshift, false);
+                }
+            }
+        }
+
+        // 3. Direct cd_offset (0 shift), allowing small <=4 KiB cd_size overshoot
+        if (cd_offset < anchor_abs) {
+            uint64_t avail = anchor_abs - cd_offset;
+            if (cd_size <= avail) {
+                push_cd(cd_offset, cd_size, 0, true);
+            } else if (cd_size - avail <= 4096ULL) {
+                push_cd(cd_offset, avail, 0, false);
+            }
+        }
+
+        // 4. Exact anchor_abs - cd_size (handles arbitrary cover size / negative shift!)
+        {
+            uint64_t cv = anchor_abs - cd_size;
+            push_cd(cv, cd_size, shift_for(cv), true);
+        }
+
+        // 5. 4 KiB backward scan before anchor_abs - cd_size: collect ALL PK\x01\x02 from earliest forward
+        // so we never stop at Entry 1 and silently drop Entry 0!
+        {
+            uint64_t expected_start = anchor_abs - cd_size;
+            uint64_t back_win = std::min<uint64_t>(expected_start, 4096ULL);
+            if (back_win > 0) {
+                uint64_t scan_start = expected_start - back_win;
+                std::vector<uint8_t> probe_buf(static_cast<size_t>(back_win + 4ULL));
+                if (vh.read_virtual(out.disks, scan_start, probe_buf.data(), probe_buf.size())) {
+                    for (size_t i = 0; i < static_cast<size_t>(back_win); ++i) {
+                        if (probe_buf[i] == 0x50 && probe_buf[i + 1] == 0x4B &&
+                            probe_buf[i + 2] == 0x01 && probe_buf[i + 3] == 0x02) {
+                            uint64_t cv = scan_start + i;
+                            push_cd(cv, cd_size, shift_for(cv), true);
+                            if (cands.size() >= 32) break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cands.empty()) {
+            diag = L"ZIP Central Directory PK\\x01\\x02 not found (cd_off=" + std::to_wstring(cd_offset) +
+                   L", cd_sz=" + std::to_wstring(cd_size) + L", anchor=" + std::to_wstring(anchor_abs) + L")";
+            return false;
+        }
+
+        // Try every deduplicated candidate with full CD parse + entry count verification + LFH calibration
+        bool saw_uncalibrated_direct = false;
+        ParsedZip uncalibrated_fallback;
+        for (const auto& c : cands) {
+            std::vector<uint8_t> cd(static_cast<size_t>(c.len));
+            if (!vh.read_virtual(out.disks, c.voff, cd.data(), cd.size())) continue;
+
+            std::vector<ZipEntry> parsed_entries;
+            bool has_enc = false;
+            if (!parse_cd_entries_buffer(cd.data(), cd.size(), exact_count_known ? cd_entries : 0ULL,
+                                         out.disks.size(), parsed_entries, has_enc)) {
+                continue;
+            }
+            if (exact_count_known && parsed_entries.size() != cd_entries) continue;
+            if (strict_lfh_verify && parsed_entries.empty()) continue;
+
+            out.base_shift = c.shift;
+            out.entries = std::move(parsed_entries);
+            out.has_encrypted = has_enc;
+
+            if (out.entries.empty()) return true;
+            if (calibrate_single_disk_shift(out, vh, req.payload_offset, strict_lfh_verify)) {
+                return true;
+            }
+            if (c.exact_len && !strict_lfh_verify && eocd_disk == 0 && req.payload_offset == 0 && !saw_uncalibrated_direct) {
+                bool any_named = false;
+                for (const auto& e : out.entries) {
+                    if (!e.name.empty()) { any_named = true; break; }
+                }
+                if (any_named) {
+                    uncalibrated_fallback.base_shift = out.base_shift;
+                    uncalibrated_fallback.entries = std::move(out.entries);
+                    uncalibrated_fallback.has_encrypted = out.has_encrypted;
+                    saw_uncalibrated_direct = true;
+                } else {
+                    out.entries.clear();
+                }
+            } else {
+                out.entries.clear();
+            }
+        }
+
+        // Preserve non-fallback ArchiveError reporting for corrupt direct standard ZIPs (payload_offset == 0)
+        if (saw_uncalibrated_direct) {
+            out.base_shift = uncalibrated_fallback.base_shift;
+            out.entries = std::move(uncalibrated_fallback.entries);
+            out.has_encrypted = uncalibrated_fallback.has_encrypted;
+            return true;
+        }
+
+        diag = L"ZIP Central Directory candidate verification/calibration failed";
+        out.entries.clear();
+        return false;
+    }
+
+    // Multi-volume ZIP branch
+    if (cd_disk >= out.disks.size()) {
+        diag = L"ZIP Central Directory disk index out of range";
+        return false;
+    }
+    uint64_t cd_voff = 0;
+    uint64_t cd_end = 0;
+    if (!checked_add_u64(out.disks[cd_disk].base_virtual, cd_offset, cd_voff) ||
+        !checked_add_u64(cd_voff, cd_size, cd_end) ||
+        cd_end > out.total_virtual_size) {
+        diag = L"Split ZIP Central Directory range out of bounds";
+        return false;
+    }
+    uint8_t sig[4]{};
+    if (!vh.read_virtual(out.disks, cd_voff, sig, 4) ||
+        std::memcmp(sig, "\x50\x4B\x01\x02", 4) != 0) {
+        diag = L"Split ZIP Central Directory signature mismatch";
+        return false;
+    }
+
+    std::vector<uint8_t> cd(static_cast<size_t>(cd_size));
+    if (!vh.read_virtual(out.disks, cd_voff, cd.data(), cd.size())) {
+        diag = L"Failed to read ZIP Central Directory bytes";
+        return false;
+    }
+
+    std::vector<ZipEntry> parsed_entries;
+    bool has_enc = false;
+    if (!parse_cd_entries_buffer(cd.data(), cd.size(), exact_count_known ? cd_entries : 0ULL,
+                                 out.disks.size(), parsed_entries, has_enc)) {
+        diag = L"Corrupt ZIP Central Directory entry structure";
+        return false;
+    }
+    if (exact_count_known && parsed_entries.size() != cd_entries) {
+        diag = L"Split ZIP Central Directory entry count mismatch";
+        return false;
+    }
+
+    out.base_shift = 0;
+    out.entries = std::move(parsed_entries);
+    out.has_encrypted = has_enc;
+
+    if (strict_lfh_verify) {
+        if (out.entries.empty()) return false;
+        size_t probe_idx = 0;
+        for (size_t i = 0; i < out.entries.size(); ++i) {
+            if (!out.entries[i].is_dir && !out.entries[i].is_special) {
+                probe_idx = i;
+                break;
+            }
+        }
+        uint64_t dv = 0;
+        if (!locate_entry_data_voff(out, vh, out.entries[probe_idx], dv)) {
+            diag = L"Split ZIP entry LFH verification failed";
+            out.entries.clear();
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Pass 3 recovery for single-disk ZIP embedded before huge trailing data (>16 MiB MP4 moov!):
+// walks LFH chain from payload_offset straight to PK\x01\x02 Central Directory.
+// Never accepts LFH-only partial chains without a complete Central Directory (prevents silent truncation!).
+bool parse_zip_via_lfh_walk(
+    const NativeRequest& req, const ZipVolumeHandles& vh, ParsedZip& out, std::wstring& diag
+) {
+    if (out.disks.size() != 1) return false;
+    uint64_t start_off = req.payload_offset;
+    uint64_t total_sz = out.total_virtual_size;
+    if (start_off >= total_sz || total_sz - start_off < 30ULL) return false;
+
+    uint8_t sig8[8]{};
+    if (total_sz - start_off >= 8ULL && vh.read_virtual(out.disks, start_off, sig8, 8) &&
+        std::memcmp(sig8, "PK00\x50\x4B\x03\x04", 8) == 0) {
+        start_off += 4ULL;
+    } else if (!vh.read_virtual(out.disks, start_off, sig8, 4) ||
+               std::memcmp(sig8, "\x50\x4B\x03\x04", 4) != 0) {
+        return false;
+    }
+
+    constexpr size_t MAX_WALK_ENTRIES = 200000;
+    uint64_t pos = start_off;
+    size_t walked_lfh_count = 0;
+    bool reached_cd = false;
+
+    for (size_t step = 0; step < MAX_WALK_ENTRIES && pos + 4ULL <= total_sz; ++step) {
+        uint8_t peek[4]{};
+        if (!vh.read_virtual(out.disks, pos, peek, 4)) break;
+        if (std::memcmp(peek, "\x50\x4B\x01\x02", 4) == 0) {
+            reached_cd = true;
+            break;
+        }
+        if (std::memcmp(peek, "\x50\x4B\x03\x04", 4) != 0) {
+            break;
+        }
+        if (total_sz - pos < 30ULL) break;
+        uint8_t lfh[30]{};
+        if (!vh.read_virtual(out.disks, pos, lfh, 30)) break;
+
+        uint16_t flags = rd16(lfh + 6);
+        uint32_t lfh_crc = rd32(lfh + 14);
+        uint64_t comp_size = rd32(lfh + 18);
+        uint64_t uncomp_size = rd32(lfh + 22);
+        uint16_t fn_len = rd16(lfh + 26);
+        uint16_t ex_len = rd16(lfh + 28);
+
+        uint64_t var_len = static_cast<uint64_t>(fn_len) + static_cast<uint64_t>(ex_len);
+        uint64_t data_pos = 0;
+        if (!checked_add_u64(pos + 30ULL, var_len, data_pos) || data_pos > total_sz) break;
+
+        bool need_z64_uncomp = (uncomp_size == 0xFFFFFFFFULL);
+        bool need_z64_comp = (comp_size == 0xFFFFFFFFULL);
+        bool got_z64_uncomp = !need_z64_uncomp;
+        bool got_z64_comp = !need_z64_comp;
+
+        if (ex_len > 0 && (need_z64_uncomp || need_z64_comp)) {
+            std::vector<uint8_t> ex_buf(ex_len);
+            if (!vh.read_virtual(out.disks, pos + 30ULL + fn_len, ex_buf.data(), ex_buf.size())) break;
+            size_t ep = 0;
+            while (ep + 4 <= ex_len) {
+                uint16_t eid = rd16(ex_buf.data() + ep);
+                uint16_t esz = rd16(ex_buf.data() + ep + 2);
+                if (esz > ex_len - (ep + 4)) break;
+                const uint8_t* ed = ex_buf.data() + ep + 4;
+                if (eid == 0x0001U) {
+                    // APPNOTE 4.5.3: LFH ZIP64 extra field contains BOTH 8B uncomp (0) and 8B comp (8) when >= 16 bytes
+                    if (esz >= 16) {
+                        if (need_z64_uncomp) { uncomp_size = rd64(ed); got_z64_uncomp = true; }
+                        if (need_z64_comp) { comp_size = rd64(ed + 8); got_z64_comp = true; }
+                    } else {
+                        size_t zp = 0;
+                        if (need_z64_uncomp && zp + 8 <= esz) { uncomp_size = rd64(ed + zp); zp += 8; got_z64_uncomp = true; }
+                        if (need_z64_comp && zp + 8 <= esz) { comp_size = rd64(ed + zp); zp += 8; got_z64_comp = true; }
+                    }
+                    break;
+                }
+                ep += 4 + esz;
+            }
+        }
+        if (!got_z64_uncomp || !got_z64_comp) return false;
+
+        // Cannot safely jump past an unknown-size streaming data-descriptor entry without CD
+        if ((flags & 0x0008U) != 0 && comp_size == 0 && uncomp_size == 0) {
+            return false;
+        }
+        uint64_t next_pos = 0;
+        if (!checked_add_u64(data_pos, comp_size, next_pos) || next_pos > total_sz) break;
+
+        // Skip optional Data Descriptor (both signatured PK\x07\x08 and headerless 12B/20B)
+        if ((flags & 0x0008U) != 0) {
+            bool is_z64_dd = (need_z64_comp || need_z64_uncomp);
+            uint64_t dd_sig_sz = is_z64_dd ? 24ULL : 16ULL;
+            uint64_t dd_nosig_sz = is_z64_dd ? 20ULL : 12ULL;
+            uint8_t dd[28]{};
+            if (total_sz - next_pos >= dd_sig_sz && vh.read_virtual(out.disks, next_pos, dd, 4) &&
+                std::memcmp(dd, "\x50\x4B\x07\x08", 4) == 0) {
+                next_pos += dd_sig_sz;
+            } else if (total_sz - next_pos >= dd_nosig_sz + 4ULL &&
+                       vh.read_virtual(out.disks, next_pos, dd, static_cast<size_t>(dd_nosig_sz + 4ULL))) {
+                const uint8_t* after = dd + dd_nosig_sz;
+                bool next_is_pk = (std::memcmp(after, "\x50\x4B\x03\x04", 4) == 0 ||
+                                   std::memcmp(after, "\x50\x4B\x01\x02", 4) == 0);
+                uint32_t dd_crc = rd32(dd);
+                uint64_t dd_comp = is_z64_dd ? rd64(dd + 4) : rd32(dd + 4);
+                if (next_is_pk && dd_comp == comp_size && (lfh_crc == 0 || dd_crc == lfh_crc)) {
+                    next_pos += dd_nosig_sz;
+                }
+            }
+        }
+
+        ++walked_lfh_count;
+        pos = next_pos;
+    }
+
+    if (!reached_cd || walked_lfh_count == 0) {
+        diag = L"ZIP LFH walk could not locate complete Central Directory";
+        return false;
+    }
+
+    // Buffered sequential CD read (256 KiB chunks); strictly reject truncated CD or oversized CD
+    constexpr uint64_t MAX_CD_READ = 64ULL * 1024 * 1024;
+    constexpr size_t IO_CHUNK = 262144;
+    uint64_t cd_pos = pos;
+    std::vector<uint8_t> cd_raw;
+    std::vector<uint8_t> io_buf;
+    uint64_t io_base = 0;
+    size_t io_len = 0;
+
+    auto ensure_cd_bytes = [&](uint64_t off, size_t need) -> const uint8_t* {
+        if (off > total_sz || need > total_sz - off) return nullptr;
+        if (off >= io_base && (off - io_base) + need <= io_len) {
+            return io_buf.data() + static_cast<size_t>(off - io_base);
+        }
+        size_t fetch = static_cast<size_t>(std::min<uint64_t>(std::max<size_t>(IO_CHUNK, need), total_sz - off));
+        io_buf.resize(fetch);
+        if (!vh.read_virtual(out.disks, off, io_buf.data(), fetch)) {
+            io_len = 0;
+            return nullptr;
+        }
+        io_base = off;
+        io_len = fetch;
+        return io_buf.data();
+    };
+
+    bool hit_cd_end = false;
+    while (cd_pos + 4ULL <= total_sz) {
+        const uint8_t* p4 = ensure_cd_bytes(cd_pos, 4);
+        if (!p4) return false;
+        if (std::memcmp(p4, "\x50\x4B\x01\x02", 4) != 0) {
+            // Require a genuine ZIP post-CD marker (EOCD / Digital Sig / ZIP64 EOCD / Locator)
+            if (std::memcmp(p4, "\x50\x4B\x05\x06", 4) == 0 ||
+                std::memcmp(p4, "\x50\x4B\x05\x05", 4) == 0 ||
+                std::memcmp(p4, "\x50\x4B\x06\x06", 4) == 0 ||
+                std::memcmp(p4, "\x50\x4B\x06\x07", 4) == 0) {
+                hit_cd_end = true;
+            }
+            break;
+        }
+        const uint8_t* hdr = ensure_cd_bytes(cd_pos, 46);
+        if (!hdr) return false;
+        uint16_t fn_len = rd16(hdr + 28);
+        uint16_t ex_len = rd16(hdr + 30);
+        uint16_t cm_len = rd16(hdr + 32);
+        size_t total_entry = 46ULL + fn_len + ex_len + cm_len;
+        if (total_entry > total_sz - cd_pos || cd_raw.size() + total_entry > MAX_CD_READ) {
+            diag = L"ZIP Central Directory truncated or exceeds limit during LFH walk";
+            return false;
+        }
+        const uint8_t* full = ensure_cd_bytes(cd_pos, total_entry);
+        if (!full) return false;
+        size_t old_sz = cd_raw.size();
+        cd_raw.resize(old_sz + total_entry);
+        std::memcpy(cd_raw.data() + old_sz, full, total_entry);
+        cd_pos += total_entry;
+    }
+
+    if (!hit_cd_end || cd_raw.empty()) {
+        diag = L"ZIP Central Directory truncated before EOCD marker";
+        return false;
+    }
+
+    std::vector<ZipEntry> parsed_cd;
+    bool has_enc = false;
+    if (!parse_cd_entries_buffer(cd_raw.data(), cd_raw.size(), 0, out.disks.size(), parsed_cd, has_enc) ||
+        parsed_cd.size() < walked_lfh_count) {
+        diag = L"ZIP Central Directory entry count mismatch after LFH walk";
+        return false;
+    }
+
+    out.base_shift = (start_off <= static_cast<uint64_t>(INT64_MAX)) ? static_cast<int64_t>(start_off) : 0;
+    out.entries = std::move(parsed_cd);
+    out.has_encrypted = has_enc;
+    if (!calibrate_single_disk_shift(out, vh, req.payload_offset, /*strict_anchor_guard=*/true)) {
+        out.entries.clear();
+        diag = L"ZIP LFH walk shift calibration failed";
+        return false;
+    }
+    return true;
+}
+
+bool parse_zip_archive(const NativeRequest& req, ParsedZip& out, std::wstring* out_diag = nullptr) {
+    out = {};
+    std::wstring diag;
+    std::vector<std::wstring> paths;
+    if (!req.volume_paths.empty()) {
+        paths = req.volume_paths;
+    } else {
+        paths.push_back(req.primary_path);
+    }
+
+    uint64_t running_base = 0;
+    for (const auto& p : paths) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(to_long_path(p).c_str(), GetFileExInfoStandard, &fad) ||
+            (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (out_diag) *out_diag = L"Cannot stat ZIP volume";
+            return false;
+        }
+        uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        uint64_t next_base = 0;
+        if (!checked_add_u64(running_base, sz, next_base)) {
+            if (out_diag) *out_diag = L"ZIP total volume size overflow";
+            return false;
+        }
+        out.disks.push_back({p, sz, running_base});
+        running_base = next_base;
+    }
+    out.total_virtual_size = running_base;
+    if (out.disks.empty() || out.disks.back().size < 22) {
+        if (out_diag) *out_diag = L"ZIP archive too small (<22 bytes)";
+        return false;
+    }
+
+    ZipVolumeHandles vh;
+    if (!vh.open_all(out.disks)) {
+        if (out_diag) *out_diag = L"Failed to open ZIP volume";
+        return false;
+    }
+
+    const ZipDisk& last_disk = out.disks.back();
+
+    // Pass 1: Standard EOCD exact-EOF match in last 65,557 bytes (fast path for 99% of standard ZIPs)
+    {
+        uint64_t tlen = std::min<uint64_t>(last_disk.size, 65557ULL);
+        uint64_t toff = last_disk.size - tlen;
+        std::vector<uint8_t> tail(static_cast<size_t>(tlen));
+        DWORD tgot = 0;
+        if (read_handle_at(vh.handles.back(), toff, tail.data(), static_cast<DWORD>(tlen), tgot) && tgot >= 22) {
+            for (size_t i = tgot - 22; ; --i) {
+                if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+                    uint16_t clen = rd16(tail.data() + i + 20);
+                    if (i + 22 + clen == tgot) {
+                        uint64_t eocd_abs = last_disk.base_virtual + toff + static_cast<uint64_t>(i);
+                        if (try_parse_from_eocd(req, vh, out, eocd_abs, tail.data() + i, /*strict_lfh_verify=*/false, diag)) {
+                            return true;
+                        }
+                    }
+                }
+                if (i == 0) break;
+            }
+        }
+    }
+
+    // Pass 2: Tolerant backward sliding-window scan up to 16 MiB (only 1 MiB RAM; handles trailing
+    // anti-censor bytes, padding, wrong comment len, or huge MP4 moov atom placed AFTER the ZIP!).
+    // Every candidate EOCD is strictly verified against real Central Directory + LFH.
+    {
+        uint64_t floor_off = (out.disks.size() == 1 && req.payload_offset < last_disk.size) ? req.payload_offset : 0ULL;
+        uint64_t avail = last_disk.size - floor_off;
+        uint64_t max_scan = std::min<uint64_t>(avail, 16ULL * 1024 * 1024);
+        uint64_t scan_floor = last_disk.size - max_scan;
+        constexpr uint64_t CHUNK_SZ = 1024ULL * 1024ULL;
+        constexpr uint64_t OVERLAP = 21ULL;
+        std::vector<uint8_t> chunk_buf;
+        int attempts = 0;
+        uint64_t win_end = last_disk.size;
+
+        while (win_end > scan_floor && attempts < 24) {
+            uint64_t win_start = (win_end - scan_floor > CHUNK_SZ) ? (win_end - CHUNK_SZ) : scan_floor;
+            uint64_t read_end = std::min<uint64_t>(last_disk.size, win_end + OVERLAP);
+            size_t rlen = static_cast<size_t>(read_end - win_start);
+            if (rlen < 22) break;
+            chunk_buf.resize(rlen);
+            DWORD tgot = 0;
+            if (!read_handle_at(vh.handles.back(), win_start, chunk_buf.data(), static_cast<DWORD>(rlen), tgot) || tgot < 22) {
+                break;
+            }
+            for (size_t i = tgot - 22; ; --i) {
+                if (chunk_buf[i] == 0x50 && chunk_buf[i + 1] == 0x4B &&
+                    chunk_buf[i + 2] == 0x05 && chunk_buf[i + 3] == 0x06) {
+                    uint64_t eocd_abs = last_disk.base_virtual + win_start + static_cast<uint64_t>(i);
+                    if (try_parse_from_eocd(req, vh, out, eocd_abs, chunk_buf.data() + i, /*strict_lfh_verify=*/true, diag)) {
+                        return true;
+                    }
+                    if (++attempts >= 24) break;
+                }
+                if (i == 0) break;
+            }
+            if (win_start == scan_floor) break;
+            win_end = win_start;
+        }
+    }
+
+    // Pass 3: Single-file LFH chain walk from payload_offset -> straight to PK\x01\x02 CD
+    // (handles >4 MiB trailing MP4 moov / appended media after ZIP, or truncated/missing EOCD!)
+    if (parse_zip_via_lfh_walk(req, vh, out, diag)) {
+        return true;
+    }
+
+    if (out_diag) {
+        *out_diag = diag.empty() ? L"EOCD signature not found in ZIP tail" : diag;
+    }
+    return false;
 }
 
 struct ZipCryptoState {
@@ -1455,6 +2184,104 @@ NativeStatus extract_or_test_zip_entry(
     return NativeStatus::UnsupportedMethod;
 }
 
+// Detect and unlock ZIP pseudo-encryption (commonly used by cloud-drive disguisers where bit 0 is
+// flipped in CD only, or in both CD & LFH, while the payload is actually unencrypted).
+// Strictly requires cryptographic CRC32 confirmation (or impossible 0-byte ZipCrypto / LFH bit 0 == 0)
+// so genuine encrypted archives (including 0-byte ZipCrypto with 12B header) are never misclassified.
+void resolve_pseudo_encryption(ParsedZip& z, const ZipVolumeHandles& vh, const std::atomic<bool>& cancel) {
+    if (!z.has_encrypted) return;
+    DeflateDecompGuard decomp;
+    if (!decomp.ptr) return;
+
+    auto read_lfh_flags = [&](const ZipEntry& e, uint16_t& out_flags) -> bool {
+        if (e.disk_start >= z.disks.size()) return false;
+        uint64_t lfh_voff = 0;
+        if (!checked_add_u64(z.disks[e.disk_start].base_virtual, e.lfh_offset, lfh_voff)) return false;
+        if (z.disks.size() == 1 && !apply_shift_u64(lfh_voff, z.base_shift, lfh_voff)) return false;
+        uint64_t lfh_end = 0;
+        if (!checked_add_u64(lfh_voff, 30ULL, lfh_end) || lfh_end > z.total_virtual_size) return false;
+        uint8_t lfh[30]{};
+        if (!vh.read_virtual(z.disks, lfh_voff, lfh, 30) || std::memcmp(lfh, "\x50\x4B\x03\x04", 4) != 0) {
+            return false;
+        }
+        out_flags = rd16(lfh + 6);
+        return true;
+    };
+
+    bool probed_double_flag = false;
+    bool archive_double_flag_pseudo = false;
+    bool any_still_encrypted = false;
+
+    for (auto& e : z.entries) {
+        if (!e.is_encrypted) continue;
+        if (e.is_aes || e.is_strong_enc) {
+            any_still_encrypted = true;
+            continue;
+        }
+        // Genuine ZipCrypto ALWAYS prepends a 12-byte encryption header; 0-byte comp_size cannot be encrypted.
+        if (e.comp_size == 0 && e.uncomp_size == 0) {
+            e.is_encrypted = false;
+            continue;
+        }
+        uint16_t lfh_flags = 0x0001U;
+        bool has_lfh = read_lfh_flags(e, lfh_flags);
+        if (has_lfh && (lfh_flags & 0x0001U) == 0) {
+            // Classic single-flag pseudo-encryption (CD bit 0 = 1, LFH bit 0 = 0): verify small probe if possible
+            if (e.comp_size <= 4ULL * 1024 * 1024 && e.uncomp_size <= 16ULL * 1024 * 1024) {
+                ZipEntry probe = e;
+                probe.is_encrypted = false;
+                if (extract_or_test_zip_entry(z, vh, probe, INVALID_HANDLE_VALUE, {}, decomp.ptr, cancel) == NativeStatus::Ok) {
+                    e.is_encrypted = false;
+                    continue;
+                }
+                any_still_encrypted = true;
+                continue;
+            }
+            // Large entry (>4 MiB) with LFH bit 0 == 0: clear flag and let extraction verify full CRC32
+            e.is_encrypted = false;
+            continue;
+        }
+        // Store with comp_size == uncomp_size cannot have a 12-byte ZipCrypto header
+        if (e.method == 0 && e.comp_size == e.uncomp_size && e.comp_size <= 4ULL * 1024 * 1024) {
+            ZipEntry probe = e;
+            probe.is_encrypted = false;
+            if (extract_or_test_zip_entry(z, vh, probe, INVALID_HANDLE_VALUE, {}, decomp.ptr, cancel) == NativeStatus::Ok) {
+                e.is_encrypted = false;
+                continue;
+            }
+        }
+        // Double-flag pseudo-encryption check (both CD & LFH bit 0 set, but data is unencrypted)
+        if (!probed_double_flag && e.uncomp_size > 0 &&
+            e.comp_size <= 4ULL * 1024 * 1024 && e.uncomp_size <= 16ULL * 1024 * 1024) {
+            probed_double_flag = true;
+            ZipEntry probe = e;
+            probe.is_encrypted = false;
+            if (extract_or_test_zip_entry(z, vh, probe, INVALID_HANDLE_VALUE, {}, decomp.ptr, cancel) == NativeStatus::Ok) {
+                archive_double_flag_pseudo = true;
+                e.is_encrypted = false;
+                continue;
+            }
+        } else if (archive_double_flag_pseudo) {
+            // Once a double-flag entry passed exact 32-bit CRC32 unencrypted, verify/clear sibling entries
+            if (e.comp_size <= 4ULL * 1024 * 1024 && e.uncomp_size <= 16ULL * 1024 * 1024) {
+                ZipEntry probe = e;
+                probe.is_encrypted = false;
+                if (extract_or_test_zip_entry(z, vh, probe, INVALID_HANDLE_VALUE, {}, decomp.ptr, cancel) == NativeStatus::Ok) {
+                    e.is_encrypted = false;
+                    continue;
+                }
+                any_still_encrypted = true;
+                continue;
+            }
+            e.is_encrypted = false;
+            continue;
+        }
+        any_still_encrypted = true;
+    }
+
+    z.has_encrypted = any_still_encrypted;
+}
+
 // Fast RAM-resident password probe for ZIP (zero disk I/O per candidate!)
 // Supports multiple probe items to eliminate 0-byte ZipCrypto 1/128 false positives.
 struct ZipProbeItem {
@@ -1653,11 +2480,18 @@ NativeStatus zip_verify_password(
     if (cancel.load(std::memory_order_relaxed)) return NativeStatus::Cancelled;
     try {
         ParsedZip z;
-        if (!parse_zip_archive(req, z)) return NativeStatus::ArchiveError;
+        if (!parse_zip_archive(req, z)) return NativeStatus::FormatParseError;
         std::wstring unsup_reason;
         if (!check_zip_supported(z, unsup_reason)) return NativeStatus::UnsupportedMethod;
         if (!z.has_encrypted) return NativeStatus::Ok;
-        if (password.empty()) return NativeStatus::NeedPassword;
+        if (password.empty()) {
+            ZipVolumeHandles vh_pseudo;
+            if (vh_pseudo.open_all(z.disks)) {
+                resolve_pseudo_encryption(z, vh_pseudo, cancel);
+            }
+            if (!z.has_encrypted) return NativeStatus::Ok;
+            return NativeStatus::NeedPassword;
+        }
 
         ZipVolumeHandles vh;
         if (!vh.open_all(z.disks)) return NativeStatus::IoError;
@@ -1706,7 +2540,7 @@ std::wstring zip_find_password_parallel(
     try {
         ParsedZip z;
         if (!parse_zip_archive(req, z)) {
-            if (out_status) *out_status = NativeStatus::ArchiveError;
+            if (out_status) *out_status = NativeStatus::FormatParseError;
             return {};
         }
         std::wstring unsup_reason;
@@ -1813,9 +2647,10 @@ NativeExtractResult zip_extract(
     NativeExtractResult res;
     try {
         ParsedZip z;
-        if (!parse_zip_archive(req, z)) {
-            res.status = NativeStatus::ArchiveError;
-            res.error_msg = L"Invalid or corrupt ZIP central directory";
+        std::wstring parse_diag;
+        if (!parse_zip_archive(req, z, &parse_diag)) {
+            res.status = NativeStatus::FormatParseError;
+            res.error_msg = L"Invalid or non-standard ZIP central directory (" + parse_diag + L")";
             return res;
         }
 
@@ -1830,9 +2665,16 @@ NativeExtractResult zip_extract(
         }
 
         if (z.has_encrypted && password.empty()) {
-            res.status = NativeStatus::NeedPassword;
-            res.error_msg = L"ZIP archive requires password";
-            return res;
+            ZipVolumeHandles vh_pseudo;
+            if (vh_pseudo.open_all(z.disks)) {
+                resolve_pseudo_encryption(z, vh_pseudo, cancel);
+            }
+            if (z.has_encrypted) {
+                res.status = NativeStatus::NeedPassword;
+                res.error_msg = L"ZIP archive requires password";
+                return res;
+            }
+            res.has_encrypted_entries = false;
         }
 
         // Resolve password byte encoding (UTF-8 vs ACP for legacy non-ASCII passwords)
