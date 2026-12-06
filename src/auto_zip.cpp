@@ -1,4 +1,4 @@
-// AUTO_ZIP v4.1 - Standalone Native C++20 Win64 Recursive Archive & Disguised Archive Extractor
+// AUTO_ZIP v4.2 - Standalone Native C++20 Win64 Recursive Archive & Disguised Archive Extractor
 // Built-in static engines: ZIP/ZIP64 (libdeflate), 7z (7-Zip SDK), RAR4/RAR5 (UnRAR), TAR/GZ/BZ2/XZ/ZSTD.
 // Zero external runtime or package dependencies (static /MT CRT, pure Win32 APIs; Bandizip bz.exe optional fallback).
 
@@ -859,12 +859,13 @@ VolumeInfo classify_raw_name(std::wstring_view clean_name) {
             }
         }
 
-        // 3. OldRarCont: <stem>.[rs]<2..3 digits>
+        // 3. OldRarCont: <stem>.[rs]<2..3 digits> (.r00..r99 => 0..99, .s00..s99 => 100..199)
         if ((after_dot.size() == 3 || after_dot.size() == 4) &&
             (after_dot[0] == L'r' || after_dot[0] == L'R' || after_dot[0] == L's' || after_dot[0] == L'S') &&
             is_all_ascii_digits(after_dot.substr(1))) {
             int num = 0;
             parse_ascii_int(after_dot.substr(1), num);
+            if (after_dot[0] == L's' || after_dot[0] == L'S') num += 100;
             info.is_explicit_volume = true;
             info.can_have_siblings = true;
             info.is_cont = true;
@@ -1166,126 +1167,370 @@ bool is_volume_sibling(const VolumeInfo& a, const VolumeInfo& b) {
     return iequals_ascii(a.disguise_suffix, b.disguise_suffix);
 }
 
-std::vector<std::wstring> gather_split_volumes(const std::wstring& file_path, const std::wstring& scope_root) {
-    std::vector<std::wstring> gathered;
-    if (!file_exists(file_path)) return gathered;
+bool parse_loose_part_name(std::wstring_view filename, std::wstring& out_stem, int& out_num) {
+    out_stem.clear();
+    out_num = -1;
+    // Matches RIGHTMOST <stem>.part<digits>.<ext> (consistent with classify_raw_name on e.g. movie.part1.cut.part2.mp4)
+    size_t pos = filename.size();
+    while (pos > 0) {
+        size_t hit = filename.rfind(L'.', pos - 1);
+        if (hit == std::wstring_view::npos) break;
+        if (hit > 0 && hit + 6 < filename.size()) {
+            std::wstring_view after = filename.substr(hit + 1);
+            if (istarts_with_ascii(after, L"part")) {
+                size_t dstart = 4;
+                size_t dend = dstart;
+                while (dend < after.size() && after[dend] >= L'0' && after[dend] <= L'9') ++dend;
+                if (dend > dstart && dend - dstart <= 6 && dend < after.size() && after[dend] == L'.') {
+                    int val = 0;
+                    if (parse_ascii_int(after.substr(dstart, dend - dstart), val)) {
+                        out_stem = std::wstring(filename.substr(0, hit));
+                        out_num = val;
+                        return true;
+                    }
+                }
+            }
+        }
+        pos = hit;
+    }
+    return false;
+}
 
-    std::wstring fname = path_filename(file_path);
+std::vector<std::wstring> split_path_segments_lower(const std::wstring& p) {
+    std::wstring full = to_lower_win32(path_full(p));
+    while (full.size() > 3 && (full.back() == L'\\' || full.back() == L'/')) full.pop_back();
+    std::vector<std::wstring> segs;
+    size_t i = 0;
+    while (i < full.size()) {
+        while (i < full.size() && (full[i] == L'\\' || full[i] == L'/')) ++i;
+        if (i >= full.size()) break;
+        size_t start = i;
+        while (i < full.size() && full[i] != L'\\' && full[i] != L'/') ++i;
+        segs.push_back(full.substr(start, i - start));
+    }
+    return segs;
+}
+
+int dir_tree_distance(const std::wstring& dir_a, const std::wstring& dir_b) {
+    auto sa = split_path_segments_lower(dir_a);
+    auto sb = split_path_segments_lower(dir_b);
+    if (sa.empty() || sb.empty() || sa[0] != sb[0]) return 9999;
+    size_t lcp = 0;
+    while (lcp < sa.size() && lcp < sb.size() && sa[lcp] == sb[lcp]) ++lcp;
+    return static_cast<int>((sa.size() - lcp) + (sb.size() - lcp));
+}
+
+bool is_safe_auto_parent_root(const std::wstring& dir) {
+    if (dir.empty() || !dir_exists(dir)) return false;
+    std::wstring full = path_full(dir);
+    if (istarts_with_ascii(full, L"\\\\?\\UNC\\")) {
+        full = L"\\\\" + full.substr(8);
+    } else if (full.starts_with(L"\\\\?\\")) {
+        full = full.substr(4);
+    }
+    while (full.size() > 3 && (full.back() == L'\\' || full.back() == L'/')) full.pop_back();
+    // Never auto-climb into a drive root (C:\) or UNC share root (\\srv\share)
+    if (full.size() <= 3) return false;
+    if (full.starts_with(L"\\\\")) {
+        size_t s1 = full.find(L'\\', 2);
+        size_t s2 = (s1 != std::wstring::npos) ? full.find(L'\\', s1 + 1) : std::wstring::npos;
+        if (s2 == std::wstring::npos) return false;
+    }
+    std::wstring low = to_lower_win32(full);
+    // NOTE: Do NOT include SystemDrive ("C:") here because GetFullPathNameW("C:") resolves to CWD!
+    static constexpr const wchar_t* blocked_env[] = {
+        L"USERPROFILE", L"SystemRoot", L"ProgramFiles", L"ProgramFiles(x86)", L"PUBLIC"
+    };
+    for (const wchar_t* ev : blocked_env) {
+        std::wstring val = trim_ws_and_quotes(get_env_var(ev));
+        if (!val.empty()) {
+            std::wstring vfull = to_lower_win32(path_full(val));
+            while (vfull.size() > 3 && (vfull.back() == L'\\' || vfull.back() == L'/')) vfull.pop_back();
+            if (low == vfull) return false;
+        }
+    }
+    // Also block C:\Users directly
+    if (low.size() >= 8 && low[1] == L':' && low.substr(2) == L"\\users") return false;
+    return true;
+}
+
+std::wstring path_root_key_lower(const std::wstring& full_path) {
+    std::wstring low = to_lower_win32(full_path);
+    if (low.starts_with(L"\\\\?\\unc\\")) low = L"\\\\" + low.substr(8);
+    else if (low.starts_with(L"\\\\?\\")) low = low.substr(4);
+    if (low.size() >= 2 && low[1] == L':') return low.substr(0, 2);
+    if (low.starts_with(L"\\\\")) {
+        size_t s1 = low.find(L'\\', 2);
+        if (s1 == std::wstring::npos) return L"";
+        size_t s2 = low.find(L'\\', s1 + 1);
+        return (s2 == std::wstring::npos) ? low : low.substr(0, s2);
+    }
+    return L"";
+}
+
+std::wstring common_ancestor_dir(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return L"";
+    auto to_dir = [](const std::wstring& p) -> std::wstring {
+        std::wstring f = path_full(p);
+        return dir_exists(f) ? f : path_parent(f);
+    };
+    std::wstring cur = to_dir(paths[0]);
+    std::wstring root0 = path_root_key_lower(cur);
+    if (cur.empty() || root0.empty()) return L"";
+    for (size_t i = 1; i < paths.size(); ++i) {
+        std::wstring d = to_dir(paths[i]);
+        if (d.empty() || path_root_key_lower(d) != root0) return L"";
+        while (!cur.empty() && !is_path_within(d, cur)) {
+            std::wstring p = path_parent(cur);
+            if (p.empty() || path_root_key_lower(p) != root0 || to_lower_win32(p) == to_lower_win32(cur)) return L"";
+            cur = p;
+        }
+        if (cur.empty()) return L"";
+    }
+    return cur;
+}
+
+// Read-only cross-directory split-volume discovery (zero file moves!).
+// Supports same-folder, scope_root-wide, and safe 1-level parent sibling-folder discovery
+// (e.g. root/1/test.part1.exe + root/2/test.part2.rar, root/1_extracted/part1 + root/2_extracted/part2,
+// old-style test.exe + test.r00, and loose disguised test.part1.mp4 + test.part2.mp4).
+std::vector<std::wstring> find_split_volumes_in_scope(
+    const std::wstring& archive_path, const std::wstring& scope_root = L"", bool allow_parent_probe = true
+) {
+    std::vector<std::wstring> result;
+    if (!file_exists(archive_path)) return result;
+
+    std::wstring fname = path_filename(archive_path);
     VolumeInfo v_info = classify_volume(fname);
-    if (!v_info.can_have_siblings) return gathered;
+    std::wstring loose_stem;
+    int loose_num = -1;
+    bool has_loose = parse_loose_part_name(fname, loose_stem, loose_num);
+    bool is_exe_single = (v_info.kind == VolumeKind::Single && iequals_ascii(path_ext(v_info.canonical_name), L".exe"));
 
-    std::wstring dir_path = path_parent(file_path);
-    std::wstring search_root = dir_path;
-    if (!scope_root.empty()) {
-        std::wstring parent = path_parent(dir_path);
-        if (!parent.empty() && is_path_within(parent, scope_root)) {
-            search_root = parent;
+    if (!v_info.can_have_siblings && !has_loose && !is_exe_single) return result;
+
+    std::wstring dir_path = path_parent(archive_path);
+    std::wstring norm_self = to_lower_win32(path_full(archive_path));
+
+    auto is_matching_cand = [&](std::wstring_view cname, const VolumeInfo& cvi, std::wstring& out_role_key) -> bool {
+        if (v_info.can_have_siblings && is_volume_sibling(v_info, cvi)) {
+            if (is_explicit_numbered_family(cvi.kind)) {
+                out_role_key = L"num|" + std::to_wstring(cvi.part_num);
+            } else if (cvi.kind == VolumeKind::OldRarCont) {
+                out_role_key = L"oldrar|" + std::to_wstring(cvi.part_num);
+            } else if (cvi.kind == VolumeKind::SplitZipCont || cvi.kind == VolumeKind::SplitZipxCont) {
+                out_role_key = L"szip|" + std::to_wstring(cvi.part_num);
+            } else {
+                out_role_key = L"main|" + to_lower_win32(cvi.canonical_name);
+            }
+            return true;
+        }
+        // Old-style RAR SFX: <stem>.exe <-> <stem>.r00/.r01/.s00
+        if (is_exe_single && cvi.kind == VolumeKind::OldRarCont &&
+            iequals_ascii(cvi.stem, path_stem(v_info.canonical_name))) {
+            out_role_key = L"oldrar|" + std::to_wstring(cvi.part_num);
+            return true;
+        }
+        if (v_info.kind == VolumeKind::OldRarCont && cvi.kind == VolumeKind::Single &&
+            iequals_ascii(path_ext(cvi.canonical_name), L".exe") &&
+            iequals_ascii(path_stem(cvi.canonical_name), v_info.stem)) {
+            out_role_key = L"main_exe";
+            return true;
+        }
+        // Loose renamed .part<N>.<ext> (e.g. test.part1.mp4 <-> test.part2.mp4 / test.part2.rar):
+        // Never cross-pair two DIFFERENT explicit archive families (e.g. pack.part1.7z vs pack.part2.rar),
+        // and never pair plain text/subtitle files (.srt/.txt/.nfo/.ass)!
+        if (has_loose) {
+            if (!(v_info.is_explicit_volume && cvi.is_explicit_volume)) {
+                std::wstring cext = path_ext(cname);
+                bool is_text_or_sub = !cext.empty() && (plain_text_extensions().contains(cext) ||
+                                                        iequals_ascii(cext, L".srt") ||
+                                                        iequals_ascii(cext, L".ass") ||
+                                                        iequals_ascii(cext, L".vtt"));
+                if (!is_text_or_sub) {
+                    std::wstring cs;
+                    int cn = -1;
+                    if (parse_loose_part_name(cname, cs, cn) && iequals_ascii(cs, loose_stem)) {
+                        out_role_key = L"num|" + std::to_wstring(cn);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    struct Picked {
+        std::wstring path;
+        int dist = 9999;
+        int prio = 0;  // 3=self, 2=plain, 1=obfuscated
+    };
+    std::unordered_map<std::wstring, Picked> best_by_role;
+    std::unordered_map<std::wstring, int> visited_max_rem;
+
+    // Always anchor archive_path itself under its own role key so duplicate copies in other folders never replace it
+    {
+        std::wstring self_role;
+        if (is_matching_cand(fname, v_info, self_role)) {
+            best_by_role[self_role] = {path_full(archive_path), -1, 3};
+        } else if (is_exe_single) {
+            best_by_role[L"main_exe"] = {path_full(archive_path), -1, 3};
         }
     }
 
-    if (!v_info.is_explicit_volume && scope_root.empty()) {
-        // Guard against scanning huge top-level folders with >20 subdirectories for plain .zip/.rar
-        int subdir_count = 0;
-        WIN32_FIND_DATAW ffd{};
-        std::wstring pat = path_join(dir_path, L"*");
-        HANDLE hFind = FindFirstFileExW(to_win32_long_path(pat).c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-        if (hFind != INVALID_HANDLE_VALUE) {
+    auto scan_tree = [&](const std::wstring& root, int max_depth, size_t max_dirs) {
+        if (root.empty() || !dir_exists(root)) return;
+        std::deque<std::pair<std::wstring, int>> q;
+        q.emplace_back(path_full(root), 0);
+        size_t dirs_seen = 0;
+        while (!q.empty() && dirs_seen < max_dirs) {
+            auto [cur_dir, depth] = std::move(q.front());
+            q.pop_front();
+            int rem_depth = max_depth - depth;
+            std::wstring dkey = to_lower_win32(cur_dir);
+            auto vit = visited_max_rem.find(dkey);
+            if (vit != visited_max_rem.end() && vit->second >= rem_depth) continue;
+            bool files_already_scanned = (vit != visited_max_rem.end());
+            visited_max_rem[dkey] = rem_depth;
+            ++dirs_seen;
+
+            WIN32_FIND_DATAW ffd{};
+            std::wstring pat = path_join(cur_dir, L"*");
+            HANDLE hFind = FindFirstFileExW(to_win32_long_path(pat).c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            if (hFind == INVALID_HANDLE_VALUE) continue;
             do {
-                std::wstring_view n(ffd.cFileName);
-                if (n == L"." || n == L"..") continue;
+                std::wstring_view name(ffd.cFileName);
+                if (name == L"." || name == L"..") continue;
                 if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                    if (++subdir_count > 20) break;
+                    if (depth < max_depth && (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                        !name.starts_with(L".auto_zip_stage_") && !iequals_ascii(name, L"__macosx")) {
+                        q.emplace_back(path_join(cur_dir, name), depth + 1);
+                    }
+                } else if (!files_already_scanned) {
+                    if (is_junk_filename(name)) continue;
+                    std::wstring full_p = path_join(cur_dir, name);
+                    if (to_lower_win32(full_p) == norm_self) continue;
+                    VolumeInfo cvi = classify_volume(name);
+                    std::wstring role;
+                    if (!is_matching_cand(name, cvi, role)) continue;
+                    int dist = dir_tree_distance(dir_path, cur_dir);
+                    int prio = cvi.is_obfuscated ? 1 : 2;
+                    auto it = best_by_role.find(role);
+                    if (it == best_by_role.end() ||
+                        (it->second.prio < 3 && (dist < it->second.dist || (dist == it->second.dist && prio > it->second.prio)))) {
+                        best_by_role[role] = {full_p, dist, prio};
+                    }
                 }
             } while (FindNextFileW(hFind, &ffd));
             FindClose(hFind);
         }
-        if (subdir_count > 20) return gathered;
+    };
+
+    // 1. Always scan archive's own folder first
+    scan_tree(dir_path, 0, 1);
+
+    // 2. Scan scope_root if provided and encloses archive_path
+    std::wstring effective_root = dir_path;
+    if (!scope_root.empty() && is_path_within(dir_path, scope_root)) {
+        effective_root = path_full(scope_root);
+        scan_tree(effective_root, 6, 2000);
     }
 
-    std::wstring norm_dir = to_lower_win32(path_full(dir_path));
-    std::deque<std::wstring> walk_q;
-    walk_q.push_back(search_root);
-
-    while (!walk_q.empty()) {
-        std::wstring cur_dir = std::move(walk_q.front());
-        walk_q.pop_front();
-
-        bool is_target_dir = (to_lower_win32(path_full(cur_dir)) == norm_dir);
-        WIN32_FIND_DATAW ffd{};
-        std::wstring pat = path_join(cur_dir, L"*");
-        HANDLE hFind = FindFirstFileExW(to_win32_long_path(pat).c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-        if (hFind == INVALID_HANDLE_VALUE) continue;
-
-        do {
-            std::wstring_view name(ffd.cFileName);
-            if (name == L"." || name == L"..") continue;
-            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && !name.starts_with(L".auto_zip_stage_")) {
-                    walk_q.push_back(path_join(cur_dir, name));
-                }
-            } else if (!is_target_dir) {
-                VolumeInfo cand = classify_volume(name);
-                if (is_volume_sibling(v_info, cand)) {
-                    std::wstring src = path_join(cur_dir, name);
-                    std::wstring dst = path_join(dir_path, name);
-                    if (!path_exists(dst) && MoveFileW(to_win32_long_path(src).c_str(), to_win32_long_path(dst).c_str())) {
-                        gathered.push_back(src);
+    // 3. For explicit split volumes (or loose .part<N>.) when no sibling was found yet inside effective_root,
+    //    safely climb 1 level up to search sibling folders (e.g. root/1/test.part1.exe -> root/2/test.part2.rar,
+    //    or root/1_extracted/test.part1.exe -> root/2/test.part2.rar).
+    bool need_parent_probe = allow_parent_probe && (v_info.is_explicit_volume || has_loose) && (best_by_role.size() <= 1);
+    if (need_parent_probe) {
+        std::wstring parent_up = path_parent(effective_root);
+        if (is_safe_auto_parent_root(parent_up)) {
+            int subdirs = 0;
+            WIN32_FIND_DATAW ffd{};
+            HANDLE hFind = FindFirstFileExW(to_win32_long_path(path_join(parent_up, L"*")).c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    std::wstring_view n(ffd.cFileName);
+                    if (n == L"." || n == L"..") continue;
+                    if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                        if (++subdirs > 64) break;
                     }
-                }
+                } while (FindNextFileW(hFind, &ffd));
+                FindClose(hFind);
             }
-        } while (FindNextFileW(hFind, &ffd));
-        FindClose(hFind);
+            if (subdirs <= 64) {
+                scan_tree(parent_up, 3, 500);
+            }
+        }
     }
 
-    return gathered;
+    // Return all matched paths (including self, matching get_sibling_volumes contract)
+    // Skip main_exe anchor if no OldRarCont was actually found
+    if (is_exe_single && best_by_role.size() <= 1) {
+        return result;
+    }
+    result.reserve(best_by_role.size());
+    for (auto& kv : best_by_role) {
+        result.push_back(std::move(kv.second.path));
+    }
+    std::sort(result.begin(), result.end(), [](const std::wstring& a, const std::wstring& b) {
+        return to_lower_win32(a) < to_lower_win32(b);
+    });
+    return result;
 }
 
 std::vector<std::wstring> get_sibling_volumes(const std::wstring& archive_path) {
-    std::vector<std::wstring> siblings;
-    if (!file_exists(archive_path)) return siblings;
-    VolumeInfo v_info = classify_volume(path_filename(archive_path));
-    if (!v_info.can_have_siblings) return siblings;
-
-    std::wstring dir_path = path_parent(archive_path);
-    WIN32_FIND_DATAW ffd{};
-    std::wstring pat = path_join(dir_path, L"*");
-    HANDLE hFind = FindFirstFileExW(to_win32_long_path(pat).c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (hFind != INVALID_HANDLE_VALUE) {
-        do {
-            if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                VolumeInfo cand = classify_volume(ffd.cFileName);
-                if (is_volume_sibling(v_info, cand)) {
-                    siblings.push_back(path_join(dir_path, ffd.cFileName));
-                }
-            }
-        } while (FindNextFileW(hFind, &ffd));
-        FindClose(hFind);
-    }
-    return siblings;
+    return find_split_volumes_in_scope(archive_path, L"", /*allow_parent_probe=*/false);
 }
 
-std::wstring resolve_main_volume(const std::wstring& file_path) {
+std::wstring resolve_main_volume(const std::wstring& file_path, const std::wstring& scope_root = L"") {
     if (!file_exists(file_path)) return file_path;
-    VolumeInfo v_info = classify_volume(path_filename(file_path));
-    if (v_info.stem.empty()) return file_path;
+    std::wstring fname = path_filename(file_path);
+    VolumeInfo v_info = classify_volume(fname);
+    std::wstring loose_stem;
+    int loose_num = -1;
+    bool has_loose = parse_loose_part_name(fname, loose_stem, loose_num);
+
+    if (v_info.stem.empty() && !has_loose) return file_path;
     if (!v_info.is_cont &&
         v_info.kind != VolumeKind::DotNumExt &&
         v_info.kind != VolumeKind::GenericNum &&
-        v_info.kind != VolumeKind::PartArchive) {
+        v_info.kind != VolumeKind::PartArchive &&
+        !(has_loose && loose_num > 1)) {
         return file_path;
     }
 
-    std::wstring dir_path = path_parent(file_path);
-    auto siblings = get_sibling_volumes(file_path);
+    auto siblings = find_split_volumes_in_scope(file_path, scope_root, /*allow_parent_probe=*/true);
 
     if (v_info.kind == VolumeKind::DotNumExt || v_info.kind == VolumeKind::GenericNum || v_info.kind == VolumeKind::PartArchive) {
         int best_num = -1;
         std::wstring best_path;
         for (const auto& sib : siblings) {
-            VolumeInfo si = classify_volume(path_filename(sib));
+            std::wstring sname = path_filename(sib);
+            VolumeInfo si = classify_volume(sname);
+            int pnum = -1;
             if (si.kind == v_info.kind && si.part_num >= 0) {
-                if (best_num < 0 || si.part_num < best_num) {
-                    best_num = si.part_num;
+                pnum = si.part_num;
+            } else if (v_info.kind == VolumeKind::PartArchive && has_loose) {
+                std::wstring cs;
+                int cn = -1;
+                if (parse_loose_part_name(sname, cs, cn) && iequals_ascii(cs, loose_stem) && cn >= 0) {
+                    pnum = cn;
+                }
+            }
+            if (pnum >= 0 && (best_num < 0 || pnum < best_num)) {
+                best_num = pnum;
+                best_path = sib;
+            }
+        }
+        if (!best_path.empty()) return best_path;
+    } else if (has_loose) {
+        int best_num = -1;
+        std::wstring best_path;
+        for (const auto& sib : siblings) {
+            std::wstring cs;
+            int cn = -1;
+            if (parse_loose_part_name(path_filename(sib), cs, cn) && iequals_ascii(cs, loose_stem) && cn >= 0) {
+                if (best_num < 0 || cn < best_num) {
+                    best_num = cn;
                     best_path = sib;
                 }
             }
@@ -1296,10 +1541,13 @@ std::wstring resolve_main_volume(const std::wstring& file_path) {
                v_info.kind == VolumeKind::SplitZipxCont) {
         std::wstring best_plain;
         std::wstring best_obf;
+        std::wstring best_exe;
         for (const auto& sib : siblings) {
             VolumeInfo si = classify_volume(path_filename(sib));
             if (!si.is_cont && si.kind == VolumeKind::Single) {
-                if (!si.is_obfuscated) {
+                if (v_info.kind == VolumeKind::OldRarCont && iequals_ascii(path_ext(si.canonical_name), L".exe")) {
+                    if (best_exe.empty()) best_exe = sib;
+                } else if (!si.is_obfuscated) {
                     if (best_plain.empty()) best_plain = sib;
                 } else {
                     if (best_obf.empty()) best_obf = sib;
@@ -1308,14 +1556,9 @@ std::wstring resolve_main_volume(const std::wstring& file_path) {
         }
         if (!best_plain.empty()) return best_plain;
         if (!best_obf.empty()) return best_obf;
+        if (!best_exe.empty()) return best_exe;
 
         if (v_info.kind == VolumeKind::OldRarCont) {
-            std::wstring exe_plain = path_join(dir_path, v_info.stem + L".exe");
-            if (file_exists(exe_plain)) return exe_plain;
-            if (!v_info.disguise_suffix.empty()) {
-                std::wstring exe_obf = path_join(dir_path, v_info.stem + L".exe" + v_info.disguise_suffix);
-                if (file_exists(exe_obf)) return exe_obf;
-            }
             std::wstring r00_plain;
             std::wstring r00_obf;
             for (const auto& sib : siblings) {
@@ -1336,18 +1579,14 @@ std::wstring resolve_main_volume(const std::wstring& file_path) {
     return file_path;
 }
 
-std::vector<std::wstring> diagnose_split_volumes(const std::wstring& archive_path) {
+std::vector<std::wstring> diagnose_split_volumes(
+    const std::wstring& archive_path, const std::vector<std::wstring>& known_siblings = {}
+) {
     std::vector<std::wstring> warnings;
     if (!file_exists(archive_path)) return warnings;
 
     VolumeInfo v_info = classify_volume(path_filename(archive_path));
     if (!v_info.can_have_siblings) return warnings;
-
-    std::wstring dir_path = path_parent(archive_path);
-    WIN32_FIND_DATAW ffd{};
-    std::wstring pat = path_join(dir_path, L"*");
-    HANDLE hFind = FindFirstFileExW(to_win32_long_path(pat).c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (hFind == INVALID_HANDLE_VALUE) return warnings;
 
     std::vector<int> explicit_parts;
     std::vector<int> split_zip_parts;
@@ -1355,22 +1594,12 @@ std::vector<std::wstring> diagnose_split_volumes(const std::wstring& archive_pat
     std::vector<int> old_rar_parts;
     bool has_rar_main = false;
 
-    do {
-        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        std::wstring_view fname(ffd.cFileName);
-        if (fname == L"." || fname == L"..") continue;
-
-        std::wstring_view stripped;
-        if (strip_incomplete_download_suffix(fname, stripped)) {
-            VolumeInfo svi = classify_volume(stripped);
-            if (is_volume_sibling(v_info, svi)) {
-                warnings.push_back(L"Incomplete download sibling detected: " + std::wstring(fname));
-            }
-            continue;
-        }
-
+    auto record_cand = [&](std::wstring_view fname) {
         VolumeInfo cand = classify_volume(fname);
-        if (!is_volume_sibling(v_info, cand)) continue;
+        bool is_exe_old_main = (v_info.kind == VolumeKind::OldRarCont && cand.kind == VolumeKind::Single &&
+                                iequals_ascii(path_ext(cand.canonical_name), L".exe") &&
+                                iequals_ascii(path_stem(cand.canonical_name), v_info.stem));
+        if (!is_volume_sibling(v_info, cand) && !is_exe_old_main) return;
 
         if (is_explicit_numbered_family(v_info.kind)) {
             if (cand.kind == v_info.kind && cand.part_num >= 0) {
@@ -1392,8 +1621,40 @@ std::vector<std::wstring> diagnose_split_volumes(const std::wstring& archive_pat
                 has_rar_main = true;
             }
         }
-    } while (FindNextFileW(hFind, &ffd));
-    FindClose(hFind);
+    };
+
+    // Check archive's own folder (also detects incomplete download siblings like .part2.rar.crdownload)
+    std::unordered_set<std::wstring> seen_paths;
+    std::wstring dir_path = path_parent(archive_path);
+    WIN32_FIND_DATAW ffd{};
+    std::wstring pat = path_join(dir_path, L"*");
+    HANDLE hFind = FindFirstFileExW(to_win32_long_path(pat).c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::wstring_view fname(ffd.cFileName);
+            if (fname == L"." || fname == L"..") continue;
+
+            std::wstring_view stripped;
+            if (strip_incomplete_download_suffix(fname, stripped)) {
+                VolumeInfo svi = classify_volume(stripped);
+                if (is_volume_sibling(v_info, svi)) {
+                    warnings.push_back(L"Incomplete download sibling detected: " + std::wstring(fname));
+                }
+                continue;
+            }
+            seen_paths.insert(to_lower_win32(path_join(dir_path, fname)));
+            record_cand(fname);
+        } while (FindNextFileW(hFind, &ffd));
+        FindClose(hFind);
+    }
+
+    // Also incorporate all cross-directory discovered siblings!
+    for (const auto& sp : known_siblings) {
+        if (seen_paths.insert(to_lower_win32(path_full(sp))).second) {
+            record_cand(path_filename(sp));
+        }
+    }
 
     auto check_gaps = [&](std::vector<int>& parts, int expected_min) {
         if (parts.empty()) return;
@@ -1448,8 +1709,12 @@ std::vector<std::wstring> diagnose_split_volumes(const std::wstring& archive_pat
 
 class StagedArchiveContext {
 public:
-    StagedArchiveContext(const std::wstring& archive_path, uint64_t payload_offset, const std::wstring& payload_ext)
-        : original_path_(archive_path), payload_offset_(payload_offset), payload_ext_(payload_ext), effective_path_(archive_path) {
+    StagedArchiveContext(
+        const std::wstring& archive_path, uint64_t payload_offset, const std::wstring& payload_ext,
+        const std::vector<std::wstring>& extra_siblings = {}
+    )
+        : original_path_(archive_path), payload_offset_(payload_offset), payload_ext_(payload_ext),
+          extra_siblings_(extra_siblings), effective_path_(archive_path) {
         init();
     }
 
@@ -1551,20 +1816,23 @@ private:
         }
 
         VolumeInfo v_info = classify_volume(path_filename(original_path_));
-        auto siblings = get_sibling_volumes(original_path_);
+        auto siblings = extra_siblings_.empty() ? get_sibling_volumes(original_path_) : extra_siblings_;
+        std::wstring norm_parent = to_lower_win32(path_full(parent_dir));
         bool any_obfuscated = v_info.is_obfuscated;
+        bool any_scattered = false;
         bool can_shift_zero = (v_info.kind == VolumeKind::DotNumExt || v_info.kind == VolumeKind::GenericNum) &&
                               v_info.part_num == 0;
         bool has_nonzero_part = false;
         for (const auto& sib : siblings) {
             VolumeInfo si = classify_volume(path_filename(sib));
             if (si.is_obfuscated) any_obfuscated = true;
+            if (to_lower_win32(path_full(path_parent(sib))) != norm_parent) any_scattered = true;
             if (can_shift_zero && si.kind == v_info.kind && si.part_num >= 1) {
                 has_nonzero_part = true;
             }
         }
         bool shift_zero_based = (can_shift_zero && has_nonzero_part);
-        if (!any_obfuscated && !shift_zero_based) return;
+        if (!any_obfuscated && !shift_zero_based && !any_scattered) return;
 
         struct PartChoice {
             std::wstring path;
@@ -1646,8 +1914,8 @@ private:
         std::wstring orig_norm = to_lower_win32(original_path_);
         bool rename_all_ok = true;
         for (const auto& part : chosen_parts) {
-            if (!part.is_obfuscated && !shift_zero_based) continue;
-            std::wstring target = path_join(path_parent(part.path), part.canonical_name);
+            if (!part.is_obfuscated && !shift_zero_based && !any_scattered) continue;
+            std::wstring target = path_join(parent_dir, part.canonical_name);
             if (to_lower_win32(target) == to_lower_win32(part.path)) continue;
             if (!path_exists(target) && MoveFileW(to_win32_long_path(part.path).c_str(), to_win32_long_path(target).c_str())) {
                 temp_renames_.emplace_back(target, part.path);
@@ -1669,6 +1937,7 @@ private:
     std::wstring original_path_;
     uint64_t payload_offset_;
     std::wstring payload_ext_;
+    std::vector<std::wstring> extra_siblings_;
     std::wstring stage_dir_;
     std::vector<std::pair<std::wstring, std::wstring>> temp_renames_;
     std::wstring effective_path_;
@@ -3067,6 +3336,63 @@ bool scan_embedded_signatures(HANDLE hFile, uint64_t file_size, EmbeddedHit& out
     return false;
 }
 
+// Validate that an embedded RAR/7z signature inside an .exe sits genuinely in the PE Overlay
+// (not inside .rsrc/.rdata or an NSIS/Inno installer) and that 7z NextHeader bounds fit inside the file.
+bool is_valid_exe_sfx_overlay(HANDLE hFile, uint64_t file_size, uint64_t emb_offset, const char* emb_fmt) {
+    if (emb_offset >= file_size) return false;
+    uint8_t dos[64]{};
+    DWORD got = 0;
+    if (read_at(hFile, 0, dos, sizeof(dos), got) && got == sizeof(dos) && dos[0] == 'M' && dos[1] == 'Z') {
+        uint32_t pe_off = read_le32(dos + 60);
+        if (pe_off >= 64 && static_cast<uint64_t>(pe_off) + 24ULL <= file_size) {
+            uint8_t pe_hdr[24]{};
+            if (read_at(hFile, pe_off, pe_hdr, sizeof(pe_hdr), got) && got == sizeof(pe_hdr) &&
+                std::memcmp(pe_hdr, "PE\0\0", 4) == 0) {
+                uint16_t num_sec = read_le16(pe_hdr + 6);
+                uint16_t opt_sz = read_le16(pe_hdr + 20);
+                uint64_t sec_off = static_cast<uint64_t>(pe_off) + 24ULL + static_cast<uint64_t>(opt_sz);
+                if (num_sec > 0 && num_sec <= 96 && sec_off + static_cast<uint64_t>(num_sec) * 40ULL <= file_size) {
+                    std::vector<uint8_t> secs(static_cast<size_t>(num_sec) * 40ULL);
+                    if (read_at(hFile, sec_off, secs.data(), static_cast<DWORD>(secs.size()), got) && got == secs.size()) {
+                        uint64_t pe_end = sec_off + secs.size();
+                        for (uint16_t s = 0; s < num_sec; ++s) {
+                            uint32_t raw_sz = read_le32(secs.data() + s * 40 + 16);
+                            uint32_t raw_ptr = read_le32(secs.data() + s * 40 + 20);
+                            if (raw_sz > 0) {
+                                uint64_t end = static_cast<uint64_t>(raw_ptr) + static_cast<uint64_t>(raw_sz);
+                                if (end > pe_end) pe_end = end;
+                            }
+                        }
+                        if (emb_offset < pe_end) return false;
+                        // Reject NSIS & Inno Setup overlays that merely embed an internal 7z/RAR resource
+                        uint8_t ov[64]{};
+                        if (pe_end < file_size && read_at(hFile, pe_end, ov, sizeof(ov), got) && got >= 20) {
+                            if (find_bytes(ov, got, reinterpret_cast<const uint8_t*>("NullsoftInst"), 12) != std::string::npos ||
+                                find_bytes(ov, got, reinterpret_cast<const uint8_t*>("Inno Setup"), 10) != std::string::npos ||
+                                std::memcmp(ov, "zlb\x1A", 4) == 0) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (std::strcmp(emb_fmt, "7z") == 0) {
+        uint8_t h7[32]{};
+        if (file_size - emb_offset < 32ULL || !read_at(hFile, emb_offset, h7, 32, got) || got != 32) return false;
+        uint64_t next_off = read_le64(h7 + 12);
+        uint64_t next_sz = read_le64(h7 + 20);
+        uint64_t nh_abs = 0;
+        uint64_t nh_end = 0;
+        if (!native::checked_add_u64(emb_offset + 32ULL, next_off, nh_abs) ||
+            !native::checked_add_u64(nh_abs, next_sz, nh_end) || nh_end > file_size) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool detect_archive(
     const std::wstring& path, const std::wstring& bz_path, const VolumeInfo& v_info,
     ArchiveHit& out_hit, bool* out_skipped_office = nullptr, bool header_only = false
@@ -3276,11 +3602,27 @@ bool detect_archive(
         if (scan_embedded_signatures(hFile, file_size, emb)) {
             bool is_exe = iequals_ascii(ext, L".exe");
             bool might_be_zip_sfx = is_exe ? has_zip_tail_eocd() : false;
+            bool valid_exe_sfx = false;
+            if (is_exe && emb.offset < BZ_HEADER_WINDOW_BYTES && emb.fmt && emb.ext &&
+                (std::strcmp(emb.fmt, "rar4") == 0 || std::strcmp(emb.fmt, "rar5") == 0 ||
+                 std::strcmp(emb.fmt, "7z") == 0)) {
+                valid_exe_sfx = is_valid_exe_sfx_overlay(hFile, file_size, emb.offset, emb.fmt);
+            }
             CloseHandle(hFile);
             if (!is_exe && emb.fmt && emb.ext) {
                 out_hit = {
                     path,
                     L"embedded_slice:" + utf8_to_wide(emb.fmt) + L"@" + std::to_wstring(emb.offset),
+                    emb.offset,
+                    emb.ext
+                };
+                return true;
+            }
+            if (valid_exe_sfx) {
+                // CRC & PE-Overlay validated RAR4/RAR5 or 7z SFX inside .exe (e.g. test.part1.exe) works natively even with --no-bz!
+                out_hit = {
+                    path,
+                    L"sfx_embedded:" + utf8_to_wide(emb.fmt) + L"@" + std::to_wstring(emb.offset),
                     emb.offset,
                     emb.ext
                 };
@@ -3326,7 +3668,7 @@ bool detect_archive(
                 out_hit = {path, L"tail_zip:" + bz_fmt, 0, L""};
                 return true;
             }
-            if (!iequals_ascii(ext, L".exe")) {
+            if (!iequals_ascii(ext, L".exe") || v_info.is_explicit_volume) {
                 if (slice_off > 0) {
                     out_hit = {path, L"tail_zip_slice@" + std::to_wstring(slice_off), slice_off, L".zip"};
                     return true;
@@ -3461,6 +3803,23 @@ ScanResult scan_directory(
         }
     }
 
+    // Pair old-style RAR SFX (<stem>.exe in one dir + <stem>.r00/.r01 in another dir)
+    for (const auto& gkey : vol_keys) {
+        if (!gkey.starts_with(L"rar|")) continue;
+        VolGroup& vg = vol_map[gkey];
+        if (!vg.mains.empty() || vg.conts.empty()) continue;
+        std::wstring stem_low = to_lower_win32(vg.conts[0].v_info.stem);
+        if (stem_low.empty()) continue;
+        std::wstring exe_key = L"single|" + stem_low + L".exe|";
+        auto eit = vol_map.find(exe_key);
+        if (eit != vol_map.end() && eit->second.mains.size() == 1) {
+            vg.mains.push_back(std::move(eit->second.mains[0]));
+            vg.total_size += vg.mains.back().size;
+            vg.is_explicit = true;
+            eit->second.mains.clear();
+        }
+    }
+
     std::unordered_set<std::wstring> seen_logical;
     std::vector<std::pair<FileEntry, std::wstring>> candidates;
 
@@ -3490,6 +3849,32 @@ ScanResult scan_directory(
                 }
             }
             vg.mains = std::move(kept_mains);
+
+            // Cross-directory .000/.001 or .part0/.part1 normalization when all part numbers are strictly distinct
+            if (vg.mains.size() > 1) {
+                std::unordered_set<int> pnums;
+                bool all_distinct = true;
+                int global_min = INT_MAX;
+                for (const auto& m : vg.mains) {
+                    if (m.v_info.part_num < 0 || !is_explicit_numbered_family(m.v_info.kind) ||
+                        !pnums.insert(m.v_info.part_num).second) {
+                        all_distinct = false;
+                        break;
+                    }
+                    if (m.v_info.part_num < global_min) global_min = m.v_info.part_num;
+                }
+                if (all_distinct && global_min != INT_MAX) {
+                    std::vector<FileEntry> kept2;
+                    for (auto& m : vg.mains) {
+                        if (m.v_info.part_num > global_min) {
+                            vg.conts.push_back(std::move(m));
+                        } else {
+                            kept2.push_back(std::move(m));
+                        }
+                    }
+                    vg.mains = std::move(kept2);
+                }
+            }
         }
 
         // Promote orphan .r00 to main if .rar doesn't exist
@@ -3521,19 +3906,18 @@ ScanResult scan_directory(
         }
     }
 
-    // Gather scattered continuations when a single main volume exists
+    // Read-only cross-directory split-volume pairing log (NEVER moves user files!)
     for (const auto& gkey : vol_keys) {
         VolGroup& vg = vol_map[gkey];
         if (vg.mains.size() != 1 || vg.conts.empty()) continue;
-        std::wstring main_dir = vg.mains[0].parent;
-        std::wstring norm_main = to_lower_win32(main_dir);
-        for (auto& c : vg.conts) {
-            if (to_lower_win32(c.parent) != norm_main && is_volume_sibling(vg.mains[0].v_info, c.v_info)) {
-                std::wstring dst = path_join(main_dir, c.name);
-                if (!path_exists(dst) && MoveFileW(to_win32_long_path(c.path).c_str(), to_win32_long_path(dst).c_str())) {
+        std::wstring norm_main = to_lower_win32(vg.mains[0].parent);
+        for (const auto& c : vg.conts) {
+            if (to_lower_win32(c.parent) != norm_main) {
+                bool is_exe_old_pair = (c.v_info.kind == VolumeKind::OldRarCont &&
+                                        vg.mains[0].v_info.kind == VolumeKind::Single &&
+                                        iequals_ascii(path_ext(vg.mains[0].v_info.canonical_name), L".exe"));
+                if (is_volume_sibling(vg.mains[0].v_info, c.v_info) || is_exe_old_pair) {
                     result.gathered.push_back(c.path);
-                    c.path = dst;
-                    c.parent = main_dir;
                 }
             }
         }
@@ -4764,11 +5148,14 @@ std::vector<std::wstring> extract_password_hints(const std::wstring& file_path, 
 // ====================================================================
 // Subsystem 6b: Extraction Helpers & COM Multi-Select File Dialog
 // ====================================================================
-std::wstring make_unique_extract_dir(const std::wstring& archive_path, std::unordered_set<std::wstring>& used_dirs) {
+std::wstring make_unique_extract_dir(
+    const std::wstring& archive_path, std::unordered_set<std::wstring>& used_dirs,
+    const std::wstring& target_parent_dir = L""
+) {
     std::wstring base_name = get_archive_base_name(path_filename(archive_path));
 
     // Windows MAX_PATH guard
-    std::wstring parent_dir = path_parent(archive_path);
+    std::wstring parent_dir = target_parent_dir.empty() ? path_parent(archive_path) : target_parent_dir;
     int max_len = std::clamp(190 - static_cast<int>(parent_dir.size()), 16, 80);
     if (static_cast<int>(base_name.size()) > max_len) {
         base_name.resize(static_cast<size_t>(max_len));
@@ -4852,6 +5239,8 @@ struct QueueItem {
     uint64_t payload_offset = 0;
     std::wstring payload_ext;
     std::wstring reason = L"input";
+    int deferred_at_extracted = -1;
+    int retry_count = 0;
 };
 
 std::vector<QueueItem> expand_initial_targets(
@@ -4859,7 +5248,7 @@ std::vector<QueueItem> expand_initial_targets(
     bool* out_had_missing = nullptr
 ) {
     if (out_had_missing) *out_had_missing = false;
-    std::vector<QueueItem> items;
+    std::vector<std::wstring> valid_paths;
     for (const auto& raw : raw_inputs) {
         std::wstring clean = trim_ws_and_quotes(raw);
         if (clean.empty()) continue;
@@ -4868,29 +5257,44 @@ std::vector<QueueItem> expand_initial_targets(
             if (out_had_missing) *out_had_missing = true;
             continue;
         }
-        if (dir_exists(clean)) {
-            std::wstring full_dir = path_full(clean);
-            logger.log(L"Scanning dropped folder: " + full_dir);
-            ScanResult sr = scan_directory(full_dir, 1000000000, 0, bz_path, true);
+        valid_paths.push_back(path_full(clean));
+    }
+
+    // When multiple files/folders are dropped together (e.g. root/1 + root/2, or 1.mp4 + 2.mp4),
+    // share their common ancestor directory as scope_root so split volumes across folders or
+    // inside separate disguised archives pair automatically!
+    std::wstring batch_root;
+    if (valid_paths.size() >= 2) {
+        std::wstring cand_root = common_ancestor_dir(valid_paths);
+        if (is_safe_auto_parent_root(cand_root)) {
+            batch_root = std::move(cand_root);
+        }
+    }
+
+    std::vector<QueueItem> items;
+    for (const auto& full_path : valid_paths) {
+        if (dir_exists(full_path)) {
+            std::wstring item_scope = batch_root.empty() ? full_path : batch_root;
+            logger.log(L"Scanning dropped folder: " + full_path);
+            ScanResult sr = scan_directory(full_path, 1000000000, 0, bz_path, true);
             for (const auto& g : sr.gathered) {
-                logger.log(L"    + gathered: " + g);
+                logger.log(L"    + paired split volume: " + g);
             }
             for (const auto& hit : sr.archives) {
-                items.push_back({path_full(hit.path), full_dir, 0, hit.payload_offset, hit.payload_ext, hit.reason});
+                items.push_back({path_full(hit.path), item_scope, 0, hit.payload_offset, hit.payload_ext, hit.reason});
             }
         } else {
-            std::wstring full_file = path_full(clean);
             ArchiveHit hit;
-            VolumeInfo vi = classify_volume(path_filename(full_file));
-            if (detect_archive(full_file, bz_path, vi, hit)) {
-                items.push_back({full_file, L"", 0, hit.payload_offset, hit.payload_ext, hit.reason});
+            VolumeInfo vi = classify_volume(path_filename(full_path));
+            if (detect_archive(full_path, bz_path, vi, hit)) {
+                items.push_back({full_path, batch_root, 0, hit.payload_offset, hit.payload_ext, hit.reason});
             } else {
                 // For an explicitly dropped .exe in standalone (--no-bz) mode, allow direct SFX payload offset detection
                 uint64_t sfx_off = 0;
                 std::wstring sfx_ext;
                 std::wstring sfx_reason = L"direct_input";
-                if (iequals_ascii(path_ext(full_file), L".exe")) {
-                    HANDLE hExe = CreateFileW(to_win32_long_path(full_file).c_str(), GENERIC_READ,
+                if (iequals_ascii(path_ext(full_path), L".exe")) {
+                    HANDLE hExe = CreateFileW(to_win32_long_path(full_path).c_str(), GENERIC_READ,
                                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                               nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
                     if (hExe != INVALID_HANDLE_VALUE) {
@@ -4907,7 +5311,7 @@ std::vector<QueueItem> expand_initial_targets(
                         CloseHandle(hExe);
                     }
                 }
-                items.push_back({full_file, L"", 0, sfx_off, sfx_ext, sfx_reason});
+                items.push_back({full_path, batch_root, 0, sfx_off, sfx_ext, sfx_reason});
             }
         }
     }
@@ -4943,17 +5347,46 @@ struct ProbeSlotDir {
 enum class NativeDispatchOutcome {
     Extracted,
     Failed,
+    PasswordFailed,
     FallbackToBz
 };
 
 native::NativeRequest build_native_request(
-    const std::wstring& archive_path, uint64_t payload_offset, const std::wstring& payload_ext
+    const std::wstring& archive_path, uint64_t payload_offset, const std::wstring& payload_ext,
+    const std::vector<std::wstring>& resolved_siblings = {}
 ) {
     native::NativeRequest req;
     req.primary_path = archive_path;
     req.payload_offset = payload_offset;
 
     VolumeInfo v_info = classify_volume(path_filename(archive_path));
+    auto siblings = resolved_siblings.empty() ? get_sibling_volumes(archive_path) : resolved_siblings;
+
+    auto populate_rar_named_volumes = [&]() {
+        if (siblings.empty()) return;
+        std::wstring norm_primary = to_lower_win32(path_full(req.primary_path));
+        for (const auto& s : siblings) {
+            std::wstring full_s = path_full(s);
+            if (to_lower_win32(full_s) == norm_primary) continue;
+            std::wstring sname = path_filename(full_s);
+            VolumeInfo si = classify_volume(sname);
+            native::NamedVolumeEntry nv;
+            nv.canonical_name_lower = to_lower_win32(si.canonical_name);
+            nv.actual_path = full_s;
+            nv.is_old_rar_cont = (si.kind == VolumeKind::OldRarCont);
+            if (si.part_num >= 0) {
+                nv.part_num = si.part_num;
+            } else {
+                std::wstring ls;
+                int ln = -1;
+                if (parse_loose_part_name(sname, ls, ln)) {
+                    nv.part_num = ln;
+                }
+            }
+            req.named_volumes.push_back(std::move(nv));
+        }
+    };
+
     if (payload_offset > 0) {
         req.format = native::detect_native_format(archive_path, payload_offset);
         if (req.format == native::NativeFormat::Gzip || req.format == native::NativeFormat::Bzip2 ||
@@ -4961,6 +5394,9 @@ native::NativeRequest build_native_request(
             req.original_stem = path_stem(archive_path) + L".out";
         } else {
             req.original_stem = path_stem(archive_path);
+        }
+        if (req.format == native::NativeFormat::Rar) {
+            populate_rar_named_volumes();
         }
         (void)payload_ext;
         return req;
@@ -4980,7 +5416,6 @@ native::NativeRequest build_native_request(
             return req;
         }
     }
-    auto siblings = get_sibling_volumes(archive_path);
 
     bool is_concat_part = (v_info.kind == VolumeKind::DotNumExt || v_info.kind == VolumeKind::GenericNum) ||
                           (v_info.kind == VolumeKind::PartArchive && !iequals_ascii(v_info.base_ext, L".rar"));
@@ -4994,7 +5429,7 @@ native::NativeRequest build_native_request(
         std::unordered_map<int, PartEntry> by_num;
         auto add_part = [&](const std::wstring& p, int prio) {
             VolumeInfo pi = classify_volume(path_filename(p));
-            if (pi.kind != v_info.kind || pi.part_num < 0) return;
+            if (pi.kind != v_info.kind || pi.part_num < 0 || !is_volume_sibling(v_info, pi)) return;
             auto it = by_num.find(pi.part_num);
             if (it == by_num.end() || prio > it->second.prio) {
                 by_num[pi.part_num] = {pi.part_num, prio, p};
@@ -5059,6 +5494,8 @@ native::NativeRequest build_native_request(
     // UnRAR does not support raw byte-split RAR (.rar.001/.rar.002); route to Bandizip fallback if available
     if (req.format == native::NativeFormat::Rar && req.volume_paths.size() > 1) {
         req.format = native::NativeFormat::Unknown;
+    } else if (req.format == native::NativeFormat::Rar) {
+        populate_rar_named_volumes();
     }
     return req;
 }
@@ -5070,13 +5507,17 @@ NativeDispatchOutcome unlock_and_extract_native(
     PasswordStore& pwd_store,
     int parallel_workers,
     Logger& logger,
-    std::wstring& last_pwd
+    std::wstring& last_pwd,
+    bool* out_missing_split = nullptr
 ) {
+    if (out_missing_split) *out_missing_split = false;
     if (req.format == native::NativeFormat::Unknown) return NativeDispatchOutcome::FallbackToBz;
 
     auto run_native_extract = [&](const std::wstring& pwd) -> native::NativeExtractResult {
         if (is_dir_non_empty(out_dir)) remove_dir_recursive_retry(out_dir);
-        return native::extract_native(req, out_dir, pwd, g_cancel_requested, parallel_workers);
+        auto r = native::extract_native(req, out_dir, pwd, g_cancel_requested, parallel_workers);
+        if (out_missing_split && r.missing_split_volume) *out_missing_split = true;
+        return r;
     };
 
     const wchar_t* fmt_name = native::format_display_name(req.format);
@@ -5117,6 +5558,11 @@ NativeDispatchOutcome unlock_and_extract_native(
             // prompting for password twice) AND transparently unlocks pseudo-encrypted ZIPs!
             auto pre_st = native::verify_password_native(req, L"", g_cancel_requested);
             if (g_cancel_requested.load(std::memory_order_relaxed) || pre_st == native::NativeStatus::Cancelled) {
+                return NativeDispatchOutcome::Failed;
+            }
+            if (pre_st == native::NativeStatus::MissingVolume) {
+                if (out_missing_split) *out_missing_split = true;
+                logger.log(L"  [FAIL] Missing split volume (native ZIP).");
                 return NativeDispatchOutcome::Failed;
             }
             if (pre_st == native::NativeStatus::FormatParseError ||
@@ -5181,6 +5627,10 @@ NativeDispatchOutcome unlock_and_extract_native(
         auto vst = native::verify_password_native(req, pw, g_cancel_requested);
         if (g_cancel_requested.load(std::memory_order_relaxed) || vst == native::NativeStatus::Cancelled) {
             return {PwdAttemptStatus::FatalError, L"Interrupted by user"};
+        }
+        if (vst == native::NativeStatus::MissingVolume) {
+            if (out_missing_split) *out_missing_split = true;
+            return {PwdAttemptStatus::FatalError, L"Missing split volume"};
         }
         if (vst == native::NativeStatus::UnsupportedMethod ||
             vst == native::NativeStatus::FormatParseError) {
@@ -5280,6 +5730,11 @@ NativeDispatchOutcome unlock_and_extract_native(
                     if (g_cancel_requested.load(std::memory_order_relaxed) || scan_st == native::NativeStatus::Cancelled) {
                         return NativeDispatchOutcome::Failed;
                     }
+                    if (scan_st == native::NativeStatus::MissingVolume) {
+                        if (out_missing_split) *out_missing_split = true;
+                        logger.log(L"  [FAIL] Missing split volume during password scan.");
+                        return NativeDispatchOutcome::Failed;
+                    }
                     if (scan_st == native::NativeStatus::UnsupportedMethod ||
                         scan_st == native::NativeStatus::FormatParseError) {
                         if (scan_st == native::NativeStatus::FormatParseError) {
@@ -5373,7 +5828,7 @@ NativeDispatchOutcome unlock_and_extract_native(
         logger.log(L"  [FAIL] wrong password.");
     }
 
-    return NativeDispatchOutcome::Failed;
+    return g_cancel_requested.load(std::memory_order_relaxed) ? NativeDispatchOutcome::Failed : NativeDispatchOutcome::PasswordFailed;
 }
 
 enum class BzExtractOutcome {
@@ -5629,19 +6084,68 @@ bool run_batch(
             continue;
         }
 
-        auto pre_gathered = gather_split_volumes(current, q_item.scope_root);
-        std::wstring resolved = resolve_main_volume(current);
+        // Non-destructive cross-directory main-volume resolution & sibling discovery
+        std::wstring orig_before_resolve = current;
+        std::wstring resolved = resolve_main_volume(current, q_item.scope_root);
         bool resolved_changed = (to_lower_win32(resolved) != to_lower_win32(current));
         if (resolved_changed) {
             logger.log(L"[INFO] Resolved continuation volume '" + path_filename(current) + L"' -> '" + path_filename(resolved) + L"'");
             current = resolved;
+            q_item.path = current;
             q_item.payload_offset = 0;
             q_item.payload_ext.clear();
+            // Ensure scope_root encloses BOTH the original continuation volume and the resolved main volume
+            // (critical when e.g. root/1/test.z01 resolves to root/2/test.zip whose is_explicit_volume is false!)
+            if (q_item.scope_root.empty() ||
+                !is_path_within(current, q_item.scope_root) ||
+                !is_path_within(orig_before_resolve, q_item.scope_root)) {
+                std::wstring pair_root = common_ancestor_dir({orig_before_resolve, current});
+                if (is_safe_auto_parent_root(pair_root)) {
+                    q_item.scope_root = std::move(pair_root);
+                }
+            }
+            // Re-detect payload_offset / payload_ext on the resolved main volume (e.g. test.part1.exe SFX!)
+            ArchiveHit re_hit;
+            VolumeInfo re_vi = classify_volume(path_filename(current));
+            if (detect_archive(current, bz_path, re_vi, re_hit)) {
+                q_item.payload_offset = re_hit.payload_offset;
+                q_item.payload_ext = re_hit.payload_ext;
+            }
         }
 
         std::wstring cur_key = to_lower_win32(current);
         if (done.contains(cur_key)) {
             logger.log(L"[SKIP] already processed: " + current);
+            continue;
+        }
+
+        std::wstring cur_fname = path_filename(current);
+        VolumeInfo cur_vi = classify_volume(cur_fname);
+        std::wstring cur_loose_stem;
+        int cur_loose_num = -1;
+        bool cur_has_loose = parse_loose_part_name(cur_fname, cur_loose_stem, cur_loose_num);
+
+        auto siblings = find_split_volumes_in_scope(current, q_item.scope_root, /*allow_parent_probe=*/true);
+        auto split_warnings = diagnose_split_volumes(current, siblings);
+
+        auto queue_has_ready_work = [&]() -> bool {
+            for (const auto& qi : queue) {
+                if (qi.deferred_at_extracted != stat_extracted) return true;
+            }
+            return false;
+        };
+
+        // Pre-extraction deferral: if this is an explicit split volume (e.g. test.part1.exe extracted from 1.mp4)
+        // whose sibling part(s) (e.g. test.part2.rar inside 2.mp4 / inner.zip) haven't been extracted yet,
+        // wait until other queued archives finish extracting!
+        if (!queue.empty() && q_item.deferred_at_extracted != stat_extracted && q_item.retry_count < 6 &&
+            (cur_vi.is_explicit_volume || cur_has_loose) &&
+            (siblings.size() <= 1 || !split_warnings.empty()) &&
+            queue_has_ready_work()) {
+            logger.log(L"[DEFER] Waiting for sibling split volume(s) while remaining archives extract: " + current);
+            q_item.deferred_at_extracted = stat_extracted;
+            ++q_item.retry_count;
+            queue.push_back(std::move(q_item));
             continue;
         }
 
@@ -5651,20 +6155,33 @@ bool run_batch(
             L"[EXTRACT #" + std::to_wstring(++stat_started) +
             L" | queue: " + std::to_wstring(queue.size()) + L"] " + current
         );
-        for (const auto& g : pre_gathered) logger.log(L"    + gathered: " + g);
-        if (resolved_changed) {
-            for (const auto& g : gather_split_volumes(current, q_item.scope_root)) {
-                logger.log(L"    + gathered: " + g);
+        std::wstring norm_cur_dir = to_lower_win32(path_full(path_parent(current)));
+        bool any_cross_dir_sib = false;
+        for (const auto& s : siblings) {
+            if (to_lower_win32(path_full(path_parent(s))) != norm_cur_dir) {
+                any_cross_dir_sib = true;
+                logger.log(L"    + paired split volume: " + s);
             }
         }
-        for (const auto& w : diagnose_split_volumes(current)) {
+        for (const auto& w : split_warnings) {
             logger.log(L"  [WARN] " + w);
         }
 
-        std::wstring out_dir = make_unique_extract_dir(current, used_out_dirs);
+        // For cross-directory split archives (e.g. root/1/test.part1.exe + root/2/test.part2.rar),
+        // extract cleanly into their common parent folder (root/test_extracted) without moving source files!
+        std::wstring target_parent_dir;
+        if (any_cross_dir_sib && siblings.size() >= 2) {
+            std::wstring common_dir = common_ancestor_dir(siblings);
+            if (is_safe_auto_parent_root(common_dir)) {
+                target_parent_dir = common_dir;
+            }
+        }
+        std::wstring out_dir = make_unique_extract_dir(current, used_out_dirs, target_parent_dir);
         bool extracted_ok = false;
+        bool missing_split = false;
+        bool pwd_failed = false;
         {
-            native::NativeRequest nreq = build_native_request(current, q_item.payload_offset, q_item.payload_ext);
+            native::NativeRequest nreq = build_native_request(current, q_item.payload_offset, q_item.payload_ext, siblings);
             bool zero_copy_native = (nreq.format == native::NativeFormat::Zip ||
                                      nreq.format == native::NativeFormat::SevenZip ||
                                      nreq.format == native::NativeFormat::Tar ||
@@ -5682,18 +6199,24 @@ bool run_batch(
                 } else if (nreq.volume_paths.size() > 1) {
                     logger.log(L"  [INFO] Virtual multi-volume native stream (" + std::to_wstring(nreq.volume_paths.size()) + L" parts)");
                 }
-                outcome = unlock_and_extract_native(nreq, current, out_dir, pwd_store, parallel_workers, logger, last_pwd);
+                outcome = unlock_and_extract_native(nreq, current, out_dir, pwd_store, parallel_workers, logger, last_pwd, &missing_split);
             } else if (nreq.format == native::NativeFormat::Rar) {
-                // UnRAR natively opens SFX .exe archives with payload_offset < 4 MiB in-place, preserving
-                // sibling multi-volume continuity (e.g. pack.part1.exe + pack.part2.rar). Only slice when
-                // offset >= 4 MiB or embedded inside non-.exe cover media.
-                bool direct_rar_sfx = (q_item.payload_offset > 0 && q_item.payload_offset < 4ULL * 1024 * 1024 &&
-                                       iequals_ascii(path_ext(current), L".exe"));
-                if (direct_rar_sfx) {
-                    logger.log(L"  [INFO] Direct native RAR SFX stream @ offset " + std::to_wstring(q_item.payload_offset) + L" bytes");
-                    outcome = unlock_and_extract_native(nreq, current, out_dir, pwd_store, parallel_workers, logger, last_pwd);
+                // UnRAR natively opens SFX/disguised archives with offset < 4 MiB AND resolves cross-directory /
+                // obfuscated sibling volumes directly in-place via UCM_CHANGEVOLUMEW (zero moves, zero hardlinks!).
+                // Only slice when payload_offset >= 4 MiB - 64 (or non-split cover media > 0 bytes).
+                bool direct_rar = (q_item.payload_offset == 0) ||
+                                  (q_item.payload_offset < (4ULL * 1024 * 1024 - 64ULL) &&
+                                   (iequals_ascii(path_ext(current), L".exe") || !nreq.named_volumes.empty() ||
+                                    cur_vi.is_explicit_volume || cur_has_loose));
+                if (direct_rar) {
+                    if (q_item.payload_offset > 0) {
+                        logger.log(L"  [INFO] Direct native RAR SFX stream @ offset " + std::to_wstring(q_item.payload_offset) + L" bytes");
+                    } else if (!nreq.named_volumes.empty()) {
+                        logger.log(L"  [INFO] Direct native RAR multi-volume stream (" + std::to_wstring(nreq.named_volumes.size() + 1) + L" parts)");
+                    }
+                    outcome = unlock_and_extract_native(nreq, current, out_dir, pwd_store, parallel_workers, logger, last_pwd, &missing_split);
                 } else {
-                    shared_staged = std::make_unique<StagedArchiveContext>(current, q_item.payload_offset, q_item.payload_ext);
+                    shared_staged = std::make_unique<StagedArchiveContext>(current, q_item.payload_offset, q_item.payload_ext, siblings);
                     if (!shared_staged->ok()) {
                         logger.log(L"  [FAIL] Failed to stage RAR payload/volumes (disk space or file lock error).");
                         outcome = NativeDispatchOutcome::Failed;
@@ -5708,13 +6231,15 @@ bool run_batch(
                         }
                         nreq.primary_path = eff_path;
                         nreq.payload_offset = 0;
-                        outcome = unlock_and_extract_native(nreq, current, out_dir, pwd_store, parallel_workers, logger, last_pwd);
+                        outcome = unlock_and_extract_native(nreq, current, out_dir, pwd_store, parallel_workers, logger, last_pwd, &missing_split);
                     }
                 }
             }
 
             if (outcome == NativeDispatchOutcome::Extracted) {
                 extracted_ok = true;
+            } else if (outcome == NativeDispatchOutcome::PasswordFailed) {
+                pwd_failed = true;
             } else if (outcome == NativeDispatchOutcome::FallbackToBz) {
                 if (!bz_path.empty()) {
                     bool tried_direct_zip = false;
@@ -5730,11 +6255,12 @@ bool run_batch(
                             bz_path, current, current, out_dir, pwd_store, parallel_workers, logger, last_pwd
                         );
                         extracted_ok = (direct_out == BzExtractOutcome::Extracted);
+                        if (direct_out == BzExtractOutcome::PasswordFailed) pwd_failed = true;
                         should_try_staged = (direct_out == BzExtractOutcome::OpenFailed);
                     }
                     if (!extracted_ok && should_try_staged && !g_cancel_requested.load(std::memory_order_relaxed)) {
                         if (!shared_staged) {
-                            shared_staged = std::make_unique<StagedArchiveContext>(current, q_item.payload_offset, q_item.payload_ext);
+                            shared_staged = std::make_unique<StagedArchiveContext>(current, q_item.payload_offset, q_item.payload_ext, siblings);
                             if (shared_staged->ok()) {
                                 const std::wstring& eff_path = shared_staged->effective_path();
                                 if (eff_path != current) {
@@ -5754,6 +6280,7 @@ bool run_batch(
                                 bz_path, shared_staged->effective_path(), current, out_dir, pwd_store, parallel_workers, logger, last_pwd
                             );
                             extracted_ok = (staged_out == BzExtractOutcome::Extracted);
+                            if (staged_out == BzExtractOutcome::PasswordFailed) pwd_failed = true;
                         }
                     }
                 } else {
@@ -5769,9 +6296,23 @@ bool run_batch(
             break;
         }
 
+        // Post-failure deferral: if extraction failed due to a missing split volume (NOT wrong/skipped password!),
+        // release out_dir and retry after remaining queued archives finish!
+        if (!extracted_ok && !pwd_failed && !queue.empty() && q_item.deferred_at_extracted != stat_extracted && q_item.retry_count < 4 &&
+            (missing_split || cur_vi.is_explicit_volume || cur_has_loose) &&
+            queue_has_ready_work()) {
+            if (dir_exists(out_dir)) remove_dir_recursive_retry(out_dir);
+            used_out_dirs.erase(to_lower_win32(out_dir));
+            logger.log(L"  [DEFER] Missing split volume(s); will retry after remaining queued archives extract.");
+            q_item.deferred_at_extracted = stat_extracted;
+            ++q_item.retry_count;
+            queue.push_back(std::move(q_item));
+            continue;
+        }
+
         done.insert(cur_key);
-        for (const auto& sib : get_sibling_volumes(current)) {
-            done.insert(to_lower_win32(sib));
+        for (const auto& sib : siblings) {
+            done.insert(to_lower_win32(path_full(sib)));
         }
 
         if (!extracted_ok) {
@@ -5782,11 +6323,13 @@ bool run_batch(
         }
 
         ++stat_extracted;
-        std::wstring next_scope = q_item.scope_root.empty() ? out_dir : q_item.scope_root;
+        std::wstring next_scope = (q_item.scope_root.empty() || !is_path_within(out_dir, q_item.scope_root))
+            ? out_dir
+            : q_item.scope_root;
         logger.log(L"  [SCAN] analyzing output dir...");
         ScanResult sr = scan_directory(out_dir, max_files, min_archive_size, bz_path, false);
         for (const auto& g : sr.gathered) {
-            logger.log(L"    + gathered: " + g);
+            logger.log(L"    + paired split volume: " + g);
         }
 
         if (sr.photo_album_fast_skip) {
@@ -5916,7 +6459,7 @@ int wmain(int argc, wchar_t* argv[]) {
 
     enable_windows_ansi();
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-    SetConsoleTitleW(L"AUTO_ZIP v4.1 (Native In-Process C++20 Engine)");
+    SetConsoleTitleW(L"AUTO_ZIP v4.2 (Native In-Process C++20 Engine)");
     native::init_native_engines();
 
     CliOptions opts = parse_cli(argc, argv);
@@ -5925,13 +6468,13 @@ int wmain(int argc, wchar_t* argv[]) {
         return 1;
     }
     if (opts.show_help) {
-        write_stdout_line(L"AUTO_ZIP v4.1 - Standalone Native Win64 Recursive & Disguised Archive Extractor", nullptr);
+        write_stdout_line(L"AUTO_ZIP v4.2 - Standalone Native Win64 Recursive & Disguised Archive Extractor", nullptr);
         write_stdout_line(L"Built-in engines: ZIP/ZIP64 (libdeflate), 7z (7-Zip), RAR4/RAR5 (UnRAR), TAR/GZ/BZ2/XZ/ZSTD", nullptr);
         write_stdout_line(L"Usage: AUTO_ZIP.exe [-v|--version] [--no-bz] [--scan-only DIR] [--pwd-file PATH] [--log-dir DIR] [--bz PATH] [--max-files N] [--min-mb N] [--max-depth N] [--workers N] [targets...]", nullptr);
         return 0;
     }
     if (opts.show_version) {
-        write_stdout_line(L"AUTO_ZIP v4.1", nullptr);
+        write_stdout_line(L"AUTO_ZIP v4.2", nullptr);
         return 0;
     }
 
@@ -5995,7 +6538,7 @@ int wmain(int argc, wchar_t* argv[]) {
 
     Logger logger(log_dir, script_dir);
     PasswordStore pwd_store(pwd_file);
-    logger.log(L"==== Session started (AUTO_ZIP v4.1 Standalone Native Engine) ====");
+    logger.log(L"==== Session started (AUTO_ZIP v4.2 Standalone Native Engine) ====");
     logger.log(L"Script dir : " + script_dir);
     logger.log(L"Engine     : Native In-Process (ZIP/7z/RAR/TAR/GZ/BZ2/XZ/ZSTD)");
     logger.log(L"Fallback   : " + (bz_path.empty() ? std::wstring(L"none (standalone mode)") : bz_path));

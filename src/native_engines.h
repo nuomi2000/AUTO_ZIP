@@ -26,15 +26,24 @@ enum class NativeStatus {
     WrongPassword,
     UnsupportedMethod,
     FormatParseError,
+    MissingVolume,
     ArchiveError,
     Cancelled,
     IoError
+};
+
+struct NamedVolumeEntry {
+    std::wstring canonical_name_lower;  // e.g. L"test.part2.rar" or L"test.r00"
+    std::wstring actual_path;           // Full on-disk path (may live in another directory or be obfuscated)
+    int part_num = -1;                  // Volume number (e.g. 2 for .part2.rar, 0 for .r00)
+    bool is_old_rar_cont = false;       // True for old-style .r00/.r01/.s00 continuation volumes
 };
 
 struct NativeRequest {
     std::wstring primary_path;
     uint64_t payload_offset = 0;
     std::vector<std::wstring> volume_paths;
+    std::vector<NamedVolumeEntry> named_volumes;  // Cross-directory / obfuscated RAR volume map
     NativeFormat format = NativeFormat::Unknown;
     std::wstring original_stem;
 };
@@ -45,6 +54,7 @@ struct NativeExtractResult {
     uint64_t files_extracted = 0;
     bool has_encrypted_entries = false;
     bool is_header_encrypted = false;
+    bool missing_split_volume = false;
 };
 
 // One-time initialization of global lookup tables (CRC32/CRC64/AES-NI/SHA1-NI/SHA256-NI).

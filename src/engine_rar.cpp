@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "native_engines.h"
@@ -260,11 +261,93 @@ bool verify_rar5_pswcheck(const Rar5PswCheckInfo& info, const std::wstring& pass
     return std::memcmp(computed, info.pswcheck, 8) == 0;
 }
 
+std::wstring rar_lower_wide(std::wstring_view s) {
+    std::wstring out(s);
+    if (!out.empty()) {
+        CharLowerBuffW(out.data(), static_cast<DWORD>(out.size()));
+    }
+    return out;
+}
+
+bool parse_asked_rar_vol_num(std::wstring_view base_lower, int& out_num, bool& out_old_cont) {
+    out_num = -1;
+    out_old_cont = false;
+    // Match old-style .r00..r99 (0..99) and .s00..s99 (100..199) at end (handles >100 volumes cleanly!)
+    size_t last_dot = base_lower.find_last_of(L'.');
+    if (last_dot != std::wstring_view::npos && last_dot + 3 <= base_lower.size()) {
+        std::wstring_view ext = base_lower.substr(last_dot + 1);
+        if ((ext.size() == 3 || ext.size() == 4) && (ext[0] == L'r' || ext[0] == L's')) {
+            int val = 0;
+            bool ok = true;
+            for (size_t i = 1; i < ext.size(); ++i) {
+                if (ext[i] < L'0' || ext[i] > L'9') { ok = false; break; }
+                val = val * 10 + (ext[i] - L'0');
+            }
+            if (ok) {
+                out_num = (ext[0] == L's') ? (100 + val) : val;
+                out_old_cont = true;
+                return true;
+            }
+        }
+    }
+    // Match RIGHTMOST .part<digits>. in basename (consistent with classify_raw_name on e.g. movie.part1.cut.part2.rar)
+    size_t pos = base_lower.size();
+    while (pos > 0) {
+        size_t hit = base_lower.rfind(L".part", pos - 1);
+        if (hit == std::wstring_view::npos) break;
+        size_t dstart = hit + 5;
+        size_t dend = dstart;
+        while (dend < base_lower.size() && base_lower[dend] >= L'0' && base_lower[dend] <= L'9') ++dend;
+        if (dend > dstart && dend - dstart <= 6 && dend < base_lower.size() && base_lower[dend] == L'.') {
+            int val = 0;
+            for (size_t i = dstart; i < dend; ++i) val = val * 10 + (base_lower[i] - L'0');
+            out_num = val;
+            out_old_cont = false;
+            return true;
+        }
+        pos = hit;
+    }
+    return false;
+}
+
 struct RarCallbackCtx {
     std::wstring password;
     const std::atomic<bool>& cancel;
+    const std::vector<NamedVolumeEntry>* named_volumes = nullptr;
+    std::unordered_set<std::wstring> offered_paths;
+    int cur_part_num = -1;
+    bool cur_is_old_cont = false;
     bool pwd_requested = false;
     bool missing_volume = false;
+
+    void init_primary(const std::wstring& primary_path) {
+        offered_paths.insert(rar_lower_wide(primary_path));
+        size_t sl = primary_path.find_last_of(L"\\/");
+        std::wstring base = rar_lower_wide(sl == std::wstring::npos ? std::wstring_view(primary_path) : std::wstring_view(primary_path).substr(sl + 1));
+        parse_asked_rar_vol_num(base, cur_part_num, cur_is_old_cont);
+    }
+
+    void record_opened_volume(std::wstring_view vol_path) {
+        std::wstring key = rar_lower_wide(vol_path);
+        offered_paths.insert(key);
+        if (named_volumes) {
+            for (const auto& nv : *named_volumes) {
+                if (rar_lower_wide(nv.actual_path) == key) {
+                    cur_part_num = nv.part_num;
+                    cur_is_old_cont = nv.is_old_rar_cont;
+                    return;
+                }
+            }
+        }
+        size_t sl = vol_path.find_last_of(L"\\/");
+        std::wstring base = rar_lower_wide(sl == std::wstring_view::npos ? vol_path : vol_path.substr(sl + 1));
+        int pn = -1;
+        bool old_c = false;
+        if (parse_asked_rar_vol_num(base, pn, old_c)) {
+            cur_part_num = pn;
+            cur_is_old_cont = old_c;
+        }
+    }
 };
 
 int CALLBACK rar_callback(UINT msg, LPARAM user_data, LPARAM p1, LPARAM p2) {
@@ -293,10 +376,95 @@ int CALLBACK rar_callback(UINT msg, LPARAM user_data, LPARAM p1, LPARAM p2) {
         dst[copy_len] = '\0';
         return 1;
     }
-    if (msg == UCM_CHANGEVOLUMEW || msg == UCM_CHANGEVOLUME) {
+    if (msg == UCM_CHANGEVOLUMEW) {
+        if (p2 == RAR_VOL_NOTIFY) {
+            if (p1 != 0) {
+                ctx->record_opened_volume(reinterpret_cast<const wchar_t*>(p1));
+            }
+            return 1;
+        }
         if (p2 == RAR_VOL_ASK) {
+            if (p1 != 0 && ctx->named_volumes && !ctx->named_volumes->empty()) {
+                std::wstring_view asked(reinterpret_cast<const wchar_t*>(p1));
+                size_t sl = asked.find_last_of(L"\\/");
+                std::wstring asked_base = rar_lower_wide(sl == std::wstring_view::npos ? asked : asked.substr(sl + 1));
+
+                auto try_offer = [&](const NamedVolumeEntry& nv) -> bool {
+                    if (nv.actual_path.empty() || nv.actual_path.size() >= 65000) return false;
+                    std::wstring key = rar_lower_wide(nv.actual_path);
+                    if (!ctx->offered_paths.insert(key).second) return false;
+                    wchar_t* dst = reinterpret_cast<wchar_t*>(p1);
+                    std::memcpy(dst, nv.actual_path.c_str(), (nv.actual_path.size() + 1) * sizeof(wchar_t));
+                    return true;
+                };
+
+                // Tier 1: Exact canonical filename match (e.g. test.part2.rar -> C:\root\2\test.part2.rar)
+                for (const auto& nv : *ctx->named_volumes) {
+                    if (nv.canonical_name_lower == asked_base && try_offer(nv)) {
+                        return 1;
+                    }
+                }
+                // Tier 2: Obfuscated continuation prefix match (e.g. test.part2.rar.mp4 starts with test.part2.rar.)
+                for (const auto& nv : *ctx->named_volumes) {
+                    if (!nv.canonical_name_lower.empty() &&
+                        asked_base.size() > nv.canonical_name_lower.size() &&
+                        asked_base.starts_with(nv.canonical_name_lower) &&
+                        asked_base[nv.canonical_name_lower.size()] == L'.' &&
+                        try_offer(nv)) {
+                        return 1;
+                    }
+                }
+                // Tier 3: Exact part-number match (handles .part1.exe -> .part2.exe/.part02.rar)
+                int asked_part = -1;
+                bool asked_old = false;
+                bool parsed_asked = parse_asked_rar_vol_num(asked_base, asked_part, asked_old);
+                if (parsed_asked) {
+                    for (const auto& nv : *ctx->named_volumes) {
+                        if (nv.part_num == asked_part && nv.is_old_rar_cont == asked_old &&
+                            try_offer(nv)) {
+                            return 1;
+                        }
+                    }
+                }
+                // Tier 4 (strictly gated): ONLY when UnRAR could not increment the volume number due to a
+                // disguised extension (e.g. "vid.part1.mp4" -> "vid.part1.mp5" where asked_part == cur_part_num,
+                // or "test.rar.mp4" -> "test.rar.m00" where !parsed_asked).
+                // STRICTLY requires exact next sequential volume (cur_part_num + 1, or 0 for old-style .r00)
+                // so a missing middle volume (e.g. part2 missing while part3 exists) is NEVER silently skipped!
+                if (parsed_asked && !asked_old && ctx->cur_part_num >= 0 && asked_part == ctx->cur_part_num) {
+                    int want_part = ctx->cur_part_num + 1;
+                    for (const auto& nv : *ctx->named_volumes) {
+                        if (!nv.is_old_rar_cont && nv.part_num == want_part && try_offer(nv)) {
+                            return 1;
+                        }
+                    }
+                } else if (!parsed_asked) {
+                    if (ctx->cur_part_num >= 0 && !ctx->cur_is_old_cont) {
+                        int want_part = ctx->cur_part_num + 1;
+                        for (const auto& nv : *ctx->named_volumes) {
+                            if (!nv.is_old_rar_cont && nv.part_num == want_part && try_offer(nv)) {
+                                return 1;
+                            }
+                        }
+                    } else {
+                        int want_old = ctx->cur_is_old_cont ? (ctx->cur_part_num + 1) : 0;
+                        for (const auto& nv : *ctx->named_volumes) {
+                            if (nv.is_old_rar_cont && nv.part_num == want_old && try_offer(nv)) {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
             ctx->missing_volume = true;
             return -1;  // Never block waiting for interactive volume prompt
+        }
+        return 1;
+    }
+    if (msg == UCM_CHANGEVOLUME) {
+        if (p2 == RAR_VOL_ASK) {
+            ctx->missing_volume = true;
+            return -1;
         }
         return 1;
     }
@@ -325,10 +493,12 @@ NativeStatus rar_code_to_status(int code, bool pwd_req, bool pwd_empty, bool psw
 }
 
 NativeStatus rar_test_locked(
-    const std::wstring& path, const std::wstring& password, const std::atomic<bool>& cancel
+    const std::wstring& path, const std::wstring& password,
+    const std::vector<NamedVolumeEntry>* named_volumes, const std::atomic<bool>& cancel
 ) {
     std::lock_guard<std::mutex> lk(g_unrar_mtx);
-    RarCallbackCtx ctx{password, cancel, false, false};
+    RarCallbackCtx ctx{password, cancel, named_volumes, {}, -1, false, false, false};
+    ctx.init_primary(path);
 
     std::wstring path_copy = path;
     RAROpenArchiveDataEx rx{};
@@ -363,15 +533,18 @@ NativeStatus rar_test_locked(
             // Skip 0-byte and link entries during password probing (UnRAR returns ERAR_SUCCESS for any password on them!)
             if (!is_empty && !is_redir) {
                 int p_code = RARProcessFileW(hArc, RAR_TEST, nullptr, nullptr);
+                if (ctx.missing_volume) return NativeStatus::MissingVolume;
                 return rar_code_to_status(p_code, true, false, false, cancel.load());
             }
         }
         int p_code = RARProcessFileW(hArc, RAR_SKIP, nullptr, nullptr);
         if (p_code != ERAR_SUCCESS) {
+            if (ctx.missing_volume) return NativeStatus::MissingVolume;
             return rar_code_to_status(p_code, ctx.pwd_requested, password.empty(), false, cancel.load());
         }
         std::memset(&hdr, 0, sizeof(hdr));
     }
+    if (ctx.missing_volume) return NativeStatus::MissingVolume;
     NativeStatus st = rar_code_to_status(r_code, ctx.pwd_requested, password.empty(), false, cancel.load());
     // If archive had ONLY 0-byte encrypted files (no header encryption & no non-empty data tested),
     // do not falsely claim any candidate password matched!
@@ -399,7 +572,7 @@ NativeStatus rar_verify_password(
         return verify_rar5_pswcheck(r5, password) ? NativeStatus::Ok : NativeStatus::WrongPassword;
     }
 
-    return rar_test_locked(req.primary_path, password, cancel);
+    return rar_test_locked(req.primary_path, password, &req.named_volumes, cancel);
 }
 
 std::wstring rar_find_password_parallel(
@@ -468,12 +641,13 @@ std::wstring rar_find_password_parallel(
                 if (out_status) *out_status = NativeStatus::Cancelled;
                 break;
             }
-            NativeStatus st = rar_test_locked(req.primary_path, pw, cancel);
+            NativeStatus st = rar_test_locked(req.primary_path, pw, &req.named_volumes, cancel);
             if (st == NativeStatus::Ok) {
                 if (out_status) *out_status = NativeStatus::Ok;
                 return pw;
             }
-            if (st == NativeStatus::UnsupportedMethod || st == NativeStatus::IoError || st == NativeStatus::Cancelled) {
+            if (st == NativeStatus::UnsupportedMethod || st == NativeStatus::MissingVolume ||
+                st == NativeStatus::IoError || st == NativeStatus::Cancelled) {
                 if (out_status) *out_status = st;
                 return {};
             }
@@ -528,7 +702,8 @@ NativeExtractResult rar_extract(
     }
 
     std::lock_guard<std::mutex> lk(g_unrar_mtx);
-    RarCallbackCtx ctx{password, cancel, false, false};
+    RarCallbackCtx ctx{password, cancel, &req.named_volumes, {}, -1, false, false, false};
+    ctx.init_primary(req.primary_path);
 
     std::wstring path_copy = req.primary_path;
     RAROpenArchiveDataEx rx{};
@@ -668,8 +843,12 @@ NativeExtractResult rar_extract(
     if (final_st == NativeStatus::Ok && r_code != ERAR_END_ARCHIVE) {
         final_st = rar_code_to_status(r_code, ctx.pwd_requested, password.empty(), psw_confirmed, cancel.load());
     }
+    if (ctx.missing_volume && final_st != NativeStatus::Cancelled) {
+        final_st = NativeStatus::MissingVolume;
+    }
     res.status = final_st;
     res.files_extracted = extracted;
+    res.missing_split_volume = ctx.missing_volume;
     if (final_st != NativeStatus::Ok) {
         if (final_st == NativeStatus::NeedPassword) res.error_msg = L"RAR archive requires password";
         else if (final_st == NativeStatus::WrongPassword) res.error_msg = L"Wrong password";

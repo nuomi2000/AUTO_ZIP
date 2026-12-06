@@ -2471,6 +2471,12 @@ size_t pick_streaming_probe_entry(const ParsedZip& z) {
     return (best_non_empty != std::string::npos) ? best_non_empty : first_any;
 }
 
+bool is_missing_split_zip_diag(const std::wstring& diag) {
+    return diag.find(L"Split ZIP") != std::wstring::npos ||
+           diag.find(L"ZIP64 total disk mismatch") != std::wstring::npos ||
+           diag.find(L"disk index out of range") != std::wstring::npos;
+}
+
 }  // namespace
 
 NativeStatus zip_verify_password(
@@ -2480,7 +2486,10 @@ NativeStatus zip_verify_password(
     if (cancel.load(std::memory_order_relaxed)) return NativeStatus::Cancelled;
     try {
         ParsedZip z;
-        if (!parse_zip_archive(req, z)) return NativeStatus::FormatParseError;
+        std::wstring parse_diag;
+        if (!parse_zip_archive(req, z, &parse_diag)) {
+            return is_missing_split_zip_diag(parse_diag) ? NativeStatus::MissingVolume : NativeStatus::FormatParseError;
+        }
         std::wstring unsup_reason;
         if (!check_zip_supported(z, unsup_reason)) return NativeStatus::UnsupportedMethod;
         if (!z.has_encrypted) return NativeStatus::Ok;
@@ -2539,8 +2548,11 @@ std::wstring zip_find_password_parallel(
 
     try {
         ParsedZip z;
-        if (!parse_zip_archive(req, z)) {
-            if (out_status) *out_status = NativeStatus::FormatParseError;
+        std::wstring parse_diag;
+        if (!parse_zip_archive(req, z, &parse_diag)) {
+            if (out_status) {
+                *out_status = is_missing_split_zip_diag(parse_diag) ? NativeStatus::MissingVolume : NativeStatus::FormatParseError;
+            }
             return {};
         }
         std::wstring unsup_reason;
@@ -2649,8 +2661,10 @@ NativeExtractResult zip_extract(
         ParsedZip z;
         std::wstring parse_diag;
         if (!parse_zip_archive(req, z, &parse_diag)) {
-            res.status = NativeStatus::FormatParseError;
+            bool is_miss = is_missing_split_zip_diag(parse_diag);
+            res.status = is_miss ? NativeStatus::MissingVolume : NativeStatus::FormatParseError;
             res.error_msg = L"Invalid or non-standard ZIP central directory (" + parse_diag + L")";
+            res.missing_split_volume = is_miss;
             return res;
         }
 
